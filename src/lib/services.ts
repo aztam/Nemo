@@ -101,7 +101,7 @@ function removePid(pidDir: string, name: string): void {
 // Service lifecycle
 // ---------------------------------------------------------------------------
 
-const SERVICE_NAMES = ["telegram-bridge", "cloudflared"] as const;
+const SERVICE_NAMES = ["telegram-bridge", "slack-bridge", "cloudflared"] as const;
 type ServiceName = (typeof SERVICE_NAMES)[number];
 
 function startService(
@@ -242,6 +242,7 @@ export function stopAll(opts: ServiceOptions = {}): void {
   const pidDir = resolvePidDir(opts);
   ensurePidDir(pidDir);
   stopService(pidDir, "cloudflared");
+  stopService(pidDir, "slack-bridge");
   stopService(pidDir, "telegram-bridge");
   info("All services stopped.");
 }
@@ -255,9 +256,12 @@ export async function startAll(opts: ServiceOptions = {}): Promise<void> {
   if (!process.env.TELEGRAM_BOT_TOKEN) {
     warn("TELEGRAM_BOT_TOKEN not set — Telegram bridge will not start.");
     warn("Create a bot via @BotFather on Telegram and set the token.");
-  } else if (!process.env.NVIDIA_API_KEY) {
-    warn("NVIDIA_API_KEY not set — Telegram bridge will not start.");
-    warn("Set NVIDIA_API_KEY if you want Telegram requests to reach inference.");
+  }
+  if (!process.env.SLACK_BOT_TOKEN || !process.env.SLACK_APP_TOKEN) {
+    warn("SLACK_BOT_TOKEN or SLACK_APP_TOKEN not set — Slack bridge will not start.");
+  }
+  if (!process.env.TELEGRAM_BOT_TOKEN && (!process.env.SLACK_BOT_TOKEN || !process.env.SLACK_APP_TOKEN)) {
+    warn("No bot tokens configured — only cloudflared will start.");
   }
 
   // Warn if no sandbox is ready
@@ -289,8 +293,8 @@ export async function startAll(opts: ServiceOptions = {}): Promise<void> {
     }
   }
 
-  // Telegram bridge (only if both token and API key are set)
-  if (process.env.TELEGRAM_BOT_TOKEN && process.env.NVIDIA_API_KEY) {
+  // Telegram bridge (only if token is set)
+  if (process.env.TELEGRAM_BOT_TOKEN) {
     const sandboxName =
       opts.sandboxName ?? process.env.NEMOCLAW_SANDBOX ?? process.env.SANDBOX_NAME ?? "default";
     startService(
@@ -298,6 +302,19 @@ export async function startAll(opts: ServiceOptions = {}): Promise<void> {
       "telegram-bridge",
       "node",
       [join(repoDir, "scripts", "telegram-bridge.js")],
+      { SANDBOX_NAME: sandboxName },
+    );
+  }
+
+  // Slack bridge (only if both tokens are set)
+  if (process.env.SLACK_BOT_TOKEN && process.env.SLACK_APP_TOKEN) {
+    const sandboxName =
+      opts.sandboxName ?? process.env.NEMOCLAW_SANDBOX ?? process.env.SANDBOX_NAME ?? "default";
+    startService(
+      pidDir,
+      "slack-bridge",
+      "node",
+      [join(repoDir, "scripts", "slack-bridge.js")],
       { SANDBOX_NAME: sandboxName },
     );
   }
@@ -357,6 +374,12 @@ export async function startAll(opts: ServiceOptions = {}): Promise<void> {
     console.log("  │  Telegram:    bridge running                        │");
   } else {
     console.log("  │  Telegram:    not started (no token)                │");
+  }
+
+  if (isRunning(pidDir, "slack-bridge")) {
+    console.log("  │  Slack:       bridge running                        │");
+  } else {
+    console.log("  │  Slack:       not started (missing tokens)          │");
   }
 
   console.log("  │                                                     │");

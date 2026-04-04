@@ -26,17 +26,18 @@ describe("getServiceStatuses", () => {
 
   it("returns stopped status when no PID files exist", () => {
     const statuses = getServiceStatuses({ pidDir });
-    expect(statuses).toHaveLength(2);
+    expect(statuses).toHaveLength(3);
     for (const s of statuses) {
       expect(s.running).toBe(false);
       expect(s.pid).toBeNull();
     }
   });
 
-  it("returns service names telegram-bridge and cloudflared", () => {
+  it("returns service names telegram-bridge, slack-bridge, and cloudflared", () => {
     const statuses = getServiceStatuses({ pidDir });
     const names = statuses.map((s) => s.name);
     expect(names).toContain("telegram-bridge");
+    expect(names).toContain("slack-bridge");
     expect(names).toContain("cloudflared");
   });
 
@@ -62,7 +63,7 @@ describe("getServiceStatuses", () => {
     const nested = join(pidDir, "nested", "deep");
     const statuses = getServiceStatuses({ pidDir: nested });
     expect(existsSync(nested)).toBe(true);
-    expect(statuses).toHaveLength(2);
+    expect(statuses).toHaveLength(3);
   });
 });
 

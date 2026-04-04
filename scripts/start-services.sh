@@ -97,7 +97,7 @@ stop_service() {
 show_status() {
   mkdir -p "$PIDDIR"
   echo ""
-  for svc in telegram-bridge cloudflared; do
+  for svc in telegram-bridge slack-bridge cloudflared; do
     if is_running "$svc"; then
       echo -e "  ${GREEN}●${NC} $svc  (PID $(cat "$PIDDIR/$svc.pid"))"
     else
@@ -119,6 +119,7 @@ do_stop() {
   mkdir -p "$PIDDIR"
   stop_service cloudflared
   stop_service telegram-bridge
+  stop_service slack-bridge
   info "All services stopped."
 }
 
@@ -126,9 +127,12 @@ do_start() {
   if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
     warn "TELEGRAM_BOT_TOKEN not set — Telegram bridge will not start."
     warn "Create a bot via @BotFather on Telegram and set the token."
-  elif [ -z "${NVIDIA_API_KEY:-}" ]; then
-    warn "NVIDIA_API_KEY not set — Telegram bridge will not start."
-    warn "Set NVIDIA_API_KEY if you want Telegram requests to reach inference."
+  fi
+  if [ -z "${SLACK_BOT_TOKEN:-}" ] || [ -z "${SLACK_APP_TOKEN:-}" ]; then
+    warn "SLACK_BOT_TOKEN or SLACK_APP_TOKEN not set — Slack bridge will not start."
+  fi
+  if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] && { [ -z "${SLACK_BOT_TOKEN:-}" ] || [ -z "${SLACK_APP_TOKEN:-}" ]; }; then
+    warn "No bot tokens configured — only cloudflared will start."
   fi
 
   command -v node >/dev/null || fail "node not found. Install Node.js first."
@@ -152,9 +156,15 @@ do_start() {
   mkdir -p "$PIDDIR"
 
   # Telegram bridge (only if token provided)
-  if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${NVIDIA_API_KEY:-}" ]; then
+  if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
     SANDBOX_NAME="$SANDBOX_NAME" start_service telegram-bridge \
       node "$REPO_DIR/scripts/telegram-bridge.js"
+  fi
+
+  # Slack bridge (only if both tokens provided)
+  if [ -n "${SLACK_BOT_TOKEN:-}" ] && [ -n "${SLACK_APP_TOKEN:-}" ]; then
+    SANDBOX_NAME="$SANDBOX_NAME" start_service slack-bridge \
+      node "$REPO_DIR/scripts/slack-bridge.js"
   fi
 
   # 3. cloudflared tunnel
@@ -197,6 +207,12 @@ do_start() {
     echo "  │  Telegram:    bridge running                        │"
   else
     echo "  │  Telegram:    not started (no token)                │"
+  fi
+
+  if is_running slack-bridge; then
+    echo "  │  Slack:       bridge running                        │"
+  else
+    echo "  │  Slack:       not started (missing tokens)          │"
   fi
 
   echo "  │                                                     │"
