@@ -8,6 +8,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -15,6 +16,7 @@ import {
   buildSandboxConfigSyncScript,
   classifySandboxCreateFailure,
   compactText,
+  createReadySandbox,
   formatEnvAssignment,
   getNavigationChoice,
   getGatewayReuseState,
@@ -44,6 +46,8 @@ import {
   summarizeCurlFailure,
   summarizeProbeFailure,
   shouldIncludeBuildContextPath,
+  finalizeSandboxInferenceSetup,
+  verifyLocalSandboxInference,
   writeSandboxConfigSyncFile,
 } from "../dist/lib/onboard";
 import { stageOptimizedSandboxBuildContext } from "../dist/lib/sandbox-build-context";
@@ -51,6 +55,37 @@ import { buildWebSearchDockerConfig } from "../dist/lib/web-search";
 
 const require = createRequire(import.meta.url);
 const { getSuggestedPolicyPresets } = require("../dist/lib/onboard.js");
+// Keep the CJS export object here so onboard helper monkey-patches affect the same module instance.
+const registry = require("../dist/lib/registry.js");
+
+function createSourceFile(source) {
+  return ts.createSourceFile("onboard.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+}
+
+function findFunctionNode(sourceFile, functionName) {
+  let found = null;
+  function visit(node) {
+    if (
+      (ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isMethodDeclaration(node)) &&
+      node.name?.getText(sourceFile) === functionName
+    ) {
+      found = node;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sourceFile);
+  assert.ok(found, `Missing function: ${functionName}`);
+  assert.ok(found.body, `Missing function body for: ${functionName}`);
+  return found;
+}
+
+function getFunctionBody(source, functionName) {
+  const sourceFile = createSourceFile(source);
+  return findFunctionNode(sourceFile, functionName).body.getText(sourceFile);
+}
 
 describe("onboard helpers", () => {
   it("classifies sandbox create timeout failures and tracks upload progress", () => {
@@ -1386,6 +1421,403 @@ console.log(JSON.stringify({
     }
   });
 
+  it("reuses the first captured inference route when verifying setup success", () => {
+    const repoRoot = path.join(import.meta.dirname, "..");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-inference-verify-once-"));
+    const fakeBin = path.join(tmpDir, "bin");
+    const scriptPath = path.join(tmpDir, "setup-inference-verify-once-check.js");
+    const onboardPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "onboard.js"));
+    const runnerPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "runner.js"));
+    const registryPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "registry.js"));
+    const resolveOpenshellPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "resolve-openshell.js"));
+    const fakeOpenshellPath = JSON.stringify(path.join(fakeBin, "openshell"));
+
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, "openshell"), "#!/usr/bin/env bash\nexit 0\n", {
+      mode: 0o755,
+    });
+
+    const script = String.raw`
+const runner = require(${runnerPath});
+const registry = require(${registryPath});
+const resolveOpenshellModule = require(${resolveOpenshellPath});
+
+let inferenceGetCalls = 0;
+runner.run = () => ({ status: 0, stdout: "", stderr: "" });
+runner.runCapture = (command) => {
+  if (command.includes("inference") && command.includes("get")) {
+    inferenceGetCalls += 1;
+    if (inferenceGetCalls === 1) {
+      return [
+        "Gateway inference:",
+        "",
+        "  Route: inference.local",
+        "  Provider: openai-api",
+        "  Model: gpt-5.4",
+        "  Version: 1",
+      ].join("\n");
+    }
+    return "";
+  }
+  return "";
+};
+registry.updateSandbox = () => true;
+resolveOpenshellModule.resolveOpenshell = () => ${fakeOpenshellPath};
+
+process.env.OPENAI_API_KEY = "sk-secret-value";
+
+const { setupInference } = require(${onboardPath});
+
+(async () => {
+  const result = await setupInference(
+    "test-box",
+    "gpt-5.4",
+    "openai-api",
+    "https://api.openai.com/v1",
+    "OPENAI_API_KEY",
+  );
+  console.log(JSON.stringify({ result, inferenceGetCalls }));
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+`;
+    fs.writeFileSync(scriptPath, script);
+
+    const result = spawnSync(process.execPath, [scriptPath], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        HOME: tmpDir,
+        PATH: `${fakeBin}:${process.env.PATH || ""}`,
+      },
+    });
+
+    try {
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout.trim().split("\n").pop())).toEqual({
+        result: { ok: true },
+        inferenceGetCalls: 1,
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies local Ollama inference.local chat routing from inside the sandbox", () => {
+    expect(
+      verifyLocalSandboxInference("sandbox-box", "smollm2:135m", "ollama-local", () =>
+        [
+          '{"id":"chatcmpl-test","choices":[{"index":0,"message":{"role":"assistant","content":"PONG"}}]}',
+          "__NEMOCLAW_HTTP_STATUS__:200",
+        ].join("\n"),
+      ),
+    ).toEqual({ ok: true });
+  });
+
+  it("treats sandbox-local inference probe status 0 as retryable", () => {
+    const outputs = [
+      ["curl: (7) Failed to connect", "__NEMOCLAW_HTTP_STATUS__:0"].join("\n"),
+      [
+        '{"id":"chatcmpl-test","choices":[{"index":0,"message":{"role":"assistant","content":"PONG"}}]}',
+        "__NEMOCLAW_HTTP_STATUS__:200",
+      ].join("\n"),
+    ];
+    let calls = 0;
+
+    const result = verifyLocalSandboxInference("sandbox-box", "smollm2:135m", "ollama-local", () => {
+      const output = outputs[calls];
+      calls += 1;
+      return output;
+    });
+
+    expect(result.ok).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  it("reports a local Ollama model mismatch when inference.local returns 404 in the sandbox", () => {
+    const result =
+      verifyLocalSandboxInference("sandbox-box", "smollm2:135m", "ollama-local", () =>
+        [
+          '{"error":{"message":"model \'smollm2:135m\' not found"}}',
+          "__NEMOCLAW_HTTP_STATUS__:404",
+        ].join("\n"),
+      );
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("sandbox 'sandbox-box'");
+    expect(result.message).toContain("model 'smollm2:135m'");
+    expect(result.message).toContain("HTTP 404");
+    expect(result.message).toContain("could not serve");
+  });
+
+  it("rejects sandbox probe payloads that are not chat completions responses", () => {
+    const result = verifyLocalSandboxInference("sandbox-box", "smollm2:135m", "ollama-local", () =>
+      ['{"id":"resp-test","output":[{"content":[{"type":"output_text","text":"PONG"}]}]}', "__NEMOCLAW_HTTP_STATUS__:200"].join(
+        "\n",
+      ),
+    );
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("Unexpected inference.local response");
+  });
+
+  it("clamps sandbox probe attempts so a zero env setting still performs one check", () => {
+    const repoRoot = path.join(import.meta.dirname, "..");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-probe-attempt-floor-"));
+    const scriptPath = path.join(tmpDir, "probe-attempt-floor-check.js");
+    const onboardPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "onboard.js"));
+
+    const script = String.raw`
+const { verifyLocalSandboxInference } = require(${onboardPath});
+
+let calls = 0;
+const result = verifyLocalSandboxInference("sandbox-box", "smollm2:135m", "ollama-local", () => {
+  calls += 1;
+  return [
+    '{"error":{"message":"model not found"}}',
+    "__NEMOCLAW_HTTP_STATUS__:404",
+  ].join("\\n");
+});
+
+console.log(JSON.stringify({ calls, result }));
+`;
+    fs.writeFileSync(scriptPath, script);
+
+    const result = spawnSync(process.execPath, [scriptPath], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        NEMOCLAW_LOCAL_SANDBOX_PROBE_ATTEMPTS: "0",
+      },
+    });
+
+    try {
+      expect(result.status).toBe(0);
+      const payload = JSON.parse(result.stdout.trim());
+      expect(payload.calls).toBe(1);
+      expect(payload.result.ok).toBe(false);
+      expect(payload.result.message).toContain("could not serve");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("registers sandbox metadata when updateSandbox cannot find the local vLLM sandbox entry", () => {
+    const repoRoot = path.join(import.meta.dirname, "..");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-finalize-register-"));
+    const fakeBin = path.join(tmpDir, "bin");
+    const scriptPath = path.join(tmpDir, "finalize-register-check.js");
+    const onboardPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "onboard.js"));
+    const runnerPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "runner.js"));
+    const registryPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "registry.js"));
+    const resolveOpenshellPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "resolve-openshell.js"));
+    const fakeOpenshellPath = JSON.stringify(path.join(fakeBin, "openshell"));
+
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, "openshell"), "#!/usr/bin/env bash\nexit 0\n", {
+      mode: 0o755,
+    });
+
+    const script = String.raw`
+const runner = require(${runnerPath});
+const registry = require(${registryPath});
+const resolveOpenshellModule = require(${resolveOpenshellPath});
+const probeCalls = [];
+const registrations = [];
+runner.runCapture = (command) => {
+  probeCalls.push(command);
+  return ['{"choices":[{"message":{"role":"assistant","content":"PONG"}}]}', "__NEMOCLAW_HTTP_STATUS__:200"].join("\n");
+};
+registry.updateSandbox = () => false;
+registry.registerSandbox = (entry) => {
+  registrations.push(entry);
+};
+resolveOpenshellModule.resolveOpenshell = () => ${fakeOpenshellPath};
+
+const { finalizeSandboxInferenceSetup } = require(${onboardPath});
+finalizeSandboxInferenceSetup("sandbox-box", "nim/meta-llama-3.1-8b-instruct", "vllm-local");
+console.log(JSON.stringify({ probeCalls, registrations }));
+`;
+    fs.writeFileSync(scriptPath, script);
+
+    const result = spawnSync(process.execPath, [scriptPath], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        HOME: tmpDir,
+        PATH: `${fakeBin}:${process.env.PATH || ""}`,
+      },
+    });
+
+    try {
+      expect(result.status).toBe(0);
+      const payload = JSON.parse(result.stdout.trim());
+      expect(payload.probeCalls).toHaveLength(1);
+      expect(payload.probeCalls[0]).toContain("sandbox-box");
+      expect(payload.probeCalls[0]).toContain("https://inference.local/v1/chat/completions");
+      expect(payload.probeCalls[0]).toContain(
+        JSON.stringify({
+          model: "nim/meta-llama-3.1-8b-instruct",
+          messages: [{ role: "user", content: "Reply with exactly one word: PONG" }],
+          max_tokens: 8,
+        }),
+      );
+      expect(payload.probeCalls[0]).toContain("\\n__NEMOCLAW_HTTP_STATUS__:%{http_code}");
+      expect(payload.registrations).toEqual([
+        {
+          name: "sandbox-box",
+          model: "nim/meta-llama-3.1-8b-instruct",
+          provider: "vllm-local",
+        },
+      ]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces local vLLM sandbox probe failures before persisting sandbox metadata", () => {
+    const repoRoot = path.join(import.meta.dirname, "..");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-finalize-vllm-fail-"));
+    const fakeBin = path.join(tmpDir, "bin");
+    const scriptPath = path.join(tmpDir, "finalize-vllm-fail-check.js");
+    const markerPath = path.join(tmpDir, "finalize-vllm-fail-marker.json");
+    const onboardPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "onboard.js"));
+    const runnerPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "runner.js"));
+    const registryPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "registry.js"));
+    const resolveOpenshellPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "resolve-openshell.js"));
+    const fakeOpenshellPath = JSON.stringify(path.join(fakeBin, "openshell"));
+
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, "openshell"), "#!/usr/bin/env bash\nexit 0\n", {
+      mode: 0o755,
+    });
+
+    const script = String.raw`
+const runner = require(${runnerPath});
+const registry = require(${registryPath});
+const resolveOpenshellModule = require(${resolveOpenshellPath});
+const fs = require("node:fs");
+const markerPath = ${JSON.stringify(markerPath)};
+const markers = { updateCalls: 0, registrations: [] };
+const writeMarkers = () => {
+  fs.writeFileSync(markerPath, JSON.stringify(markers));
+};
+runner.runCapture = () => [
+  "{\"error\":{\"message\":\"model 'nim/meta-llama-3.1-8b-instruct' not found\"}}",
+  "__NEMOCLAW_HTTP_STATUS__:404",
+].join("\n");
+registry.updateSandbox = (...args) => {
+  markers.updateCalls += 1;
+  writeMarkers();
+  return true;
+};
+registry.registerSandbox = (entry) => {
+  markers.registrations.push(entry);
+  writeMarkers();
+};
+resolveOpenshellModule.resolveOpenshell = () => ${fakeOpenshellPath};
+
+const { finalizeSandboxInferenceSetup } = require(${onboardPath});
+finalizeSandboxInferenceSetup("sandbox-box", "nim/meta-llama-3.1-8b-instruct", "vllm-local");
+`;
+    fs.writeFileSync(scriptPath, script);
+
+    const result = spawnSync(process.execPath, [scriptPath], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        HOME: tmpDir,
+        PATH: `${fakeBin}:${process.env.PATH || ""}`,
+      },
+    });
+
+    try {
+      expect(result.status).toBe(1);
+      const markers = fs.existsSync(markerPath)
+        ? JSON.parse(fs.readFileSync(markerPath, "utf-8"))
+        : { updateCalls: 0, registrations: [] };
+      expect(markers.updateCalls).toBe(0);
+      expect(markers.registrations).toEqual([]);
+      expect(result.stderr).toContain("Local vLLM was configured");
+      expect(result.stderr).toContain("nim/meta-llama-3.1-8b-instruct");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces local sandbox probe failures before persisting sandbox metadata", () => {
+    const repoRoot = path.join(import.meta.dirname, "..");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-finalize-fail-"));
+    const fakeBin = path.join(tmpDir, "bin");
+    const scriptPath = path.join(tmpDir, "finalize-fail-check.js");
+    const markerPath = path.join(tmpDir, "finalize-fail-marker.json");
+    const onboardPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "onboard.js"));
+    const runnerPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "runner.js"));
+    const registryPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "registry.js"));
+    const resolveOpenshellPath = JSON.stringify(path.join(repoRoot, "dist", "lib", "resolve-openshell.js"));
+    const fakeOpenshellPath = JSON.stringify(path.join(fakeBin, "openshell"));
+
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, "openshell"), "#!/usr/bin/env bash\nexit 0\n", {
+      mode: 0o755,
+    });
+
+    const script = String.raw`
+const runner = require(${runnerPath});
+const registry = require(${registryPath});
+const resolveOpenshellModule = require(${resolveOpenshellPath});
+const fs = require("node:fs");
+const markerPath = ${JSON.stringify(markerPath)};
+const markers = { updateCalls: 0, registrations: [] };
+const writeMarkers = () => {
+  fs.writeFileSync(markerPath, JSON.stringify(markers));
+};
+runner.runCapture = () => [
+  "{\"error\":{\"message\":\"model 'smollm2:135m' not found\"}}",
+  "__NEMOCLAW_HTTP_STATUS__:404",
+].join("\n");
+registry.updateSandbox = (...args) => {
+  markers.updateCalls += 1;
+  writeMarkers();
+  return true;
+};
+registry.registerSandbox = (entry) => {
+  markers.registrations.push(entry);
+  writeMarkers();
+};
+resolveOpenshellModule.resolveOpenshell = () => ${fakeOpenshellPath};
+
+const { finalizeSandboxInferenceSetup } = require(${onboardPath});
+finalizeSandboxInferenceSetup("sandbox-box", "smollm2:135m", "ollama-local");
+`;
+    fs.writeFileSync(scriptPath, script);
+
+    const result = spawnSync(process.execPath, [scriptPath], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        HOME: tmpDir,
+        PATH: `${fakeBin}:${process.env.PATH || ""}`,
+      },
+    });
+
+    try {
+      expect(result.status).toBe(1);
+      const markers = fs.existsSync(markerPath)
+        ? JSON.parse(fs.readFileSync(markerPath, "utf-8"))
+        : { updateCalls: 0, registrations: [] };
+      expect(markers.updateCalls).toBe(0);
+      expect(markers.registrations).toEqual([]);
+      expect(result.stderr).toContain("Local Ollama was configured");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("detects when OpenClaw is already configured inside the sandbox", () => {
     const repoRoot = path.join(import.meta.dirname, "..");
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-openclaw-ready-"));
@@ -1836,6 +2268,59 @@ const { setupInference } = require(${onboardPath});
       source,
       /startRecordedStep\("sandbox", \{ sandboxName, provider, model \}\);\s*selectedMessagingChannels = await setupMessagingChannels\(\);\s*onboardSession\.updateSession\(\(current\) => \{\s*current\.messagingChannels = selectedMessagingChannels;\s*return current;\s*\}\);\s*sandboxName = await createSandbox\(\s*gpu,\s*model,\s*provider,\s*preferredInferenceApi,\s*sandboxName,\s*webSearchConfig,\s*selectedMessagingChannels,\s*fromDockerfile,\s*agent,\s*dangerouslySkipPermissions,\s*\);/,
     );
+  });
+
+  it("creates the sandbox before completing the step and finalizing inference setup", async () => {
+    const calls = [];
+    const onboardSessionImpl = {
+      markStepComplete: (...args) => {
+        calls.push({ name: "markStepComplete", args });
+      },
+    };
+
+    const sandboxName = await createReadySandbox({
+      gpu: { vendor: "nvidia" },
+      model: "smollm2:135m",
+      provider: "ollama-local",
+      preferredInferenceApi: null,
+      sandboxName: "sandbox-requested",
+      webSearchConfig: null,
+      selectedMessagingChannels: ["discord"],
+      fromDockerfile: null,
+      agent: null,
+      dangerouslySkipPermissions: false,
+      createSandboxImpl: async (...args) => {
+        calls.push({ name: "createSandbox", args });
+        return "sandbox-created";
+      },
+      onboardSessionImpl,
+      finalizeSandboxInferenceSetupImpl: (...args) => {
+        calls.push({ name: "finalizeSandboxInferenceSetup", args });
+      },
+    });
+
+    expect(sandboxName).toBe("sandbox-created");
+    expect(calls.map(({ name }) => name)).toEqual([
+      "createSandbox",
+      "finalizeSandboxInferenceSetup",
+      "markStepComplete",
+    ]);
+    expect(calls[0].args[4]).toBe("sandbox-requested");
+    expect(calls[1].args).toEqual([
+      "sandbox-created",
+      "smollm2:135m",
+      "ollama-local",
+      null,
+    ]);
+    expect(calls[2].args).toEqual([
+      "sandbox",
+      {
+        sandboxName: "sandbox-created",
+        provider: "ollama-local",
+        model: "smollm2:135m",
+        nimContainer: null,
+      },
+    ]);
   });
 
   it("prints numbered step headers even when onboarding skips resumed steps", () => {
@@ -4299,19 +4784,9 @@ const { createSandbox } = require(${onboardPath});
       path.join(import.meta.dirname, "..", "src", "lib", "onboard.ts"),
       "utf-8",
     );
-    // Extract the promptValidatedSandboxName function body
-    const fnMatch = source.match(
-      /async function promptValidatedSandboxName\(\)\s*\{([\s\S]*?)\n\}/,
-    );
-    assert.ok(fnMatch, "promptValidatedSandboxName function not found");
-    const fnBody = fnMatch[1];
-    // Verify the bounded retry loop exists within this function
-    assert.match(fnBody, /MAX_ATTEMPTS/);
-    assert.match(fnBody, /for\s*\(let attempt/);
+    const fnBody = getFunctionBody(source, "promptValidatedSandboxName");
     assert.match(fnBody, /Please try again/);
-    // Exits after too many invalid attempts
     assert.match(fnBody, /Too many invalid attempts/);
-    // Non-interactive still exits within this function
     assert.match(fnBody, /isNonInteractive\(\)/);
     assert.match(fnBody, /process\.exit\(1\)/);
   });

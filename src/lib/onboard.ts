@@ -22,6 +22,15 @@ function envInt(name, fallback) {
 
 /** Inference timeout (seconds) for local providers (Ollama, vLLM, NIM). */
 const LOCAL_INFERENCE_TIMEOUT_SECS = envInt("NEMOCLAW_LOCAL_INFERENCE_TIMEOUT", 180);
+/** Retry budget for sandbox-local inference.local verification. */
+const LOCAL_SANDBOX_PROBE_ATTEMPTS = Math.max(
+  1,
+  envInt("NEMOCLAW_LOCAL_SANDBOX_PROBE_ATTEMPTS", 3),
+);
+/** Delay between retryable sandbox-local inference.local probes. */
+const LOCAL_SANDBOX_PROBE_DELAY_SECS = envInt("NEMOCLAW_LOCAL_SANDBOX_PROBE_DELAY", 2);
+/** curl --max-time bound (seconds) for sandbox-local inference.local probes. */
+const LOCAL_SANDBOX_PROBE_MAX_TIME_SECS = envInt("NEMOCLAW_LOCAL_SANDBOX_PROBE_MAX_TIME", 20);
 const { ROOT, SCRIPTS, redact, run, runCapture, shellQuote } = require("./runner");
 const { stageOptimizedSandboxBuildContext } = require("./sandbox-build-context");
 const {
@@ -711,6 +720,17 @@ function verifyInferenceRoute(_provider, _model) {
     console.error("  OpenShell inference route was not configured.");
     process.exit(1);
   }
+  if (_provider && _model) {
+    const live = parseGatewayInference(output);
+    const liveProvider = live?.provider || "unknown";
+    const liveModel = live?.model || "unknown";
+    if (liveProvider !== _provider || liveModel !== _model) {
+      console.error(
+        `  OpenShell inference route mismatch. Expected ${_provider} / ${_model}, got ${liveProvider} / ${liveModel}.`,
+      );
+      process.exit(1);
+    }
+  }
 }
 
 function isInferenceRouteReady(provider, model) {
@@ -718,6 +738,239 @@ function isInferenceRouteReady(provider, model) {
     runCaptureOpenshell(["inference", "get"], { ignoreError: true }),
   );
   return Boolean(live && live.provider === provider && live.model === model);
+}
+
+/**
+ * @typedef {Object} SandboxInferenceProbeResult
+ * @property {boolean} ok
+ * @property {boolean} [retryable]
+ * @property {string} [message]
+ */
+
+/** @typedef {typeof runCaptureOpenshell} SandboxProbeRunner */
+
+/**
+ * Parse the response from a sandbox-local `inference.local` probe.
+ *
+ * @param {string | undefined} output
+ * @returns {SandboxInferenceProbeResult}
+ */
+function parseSandboxInferenceProbe(output) {
+  if (!output) {
+    return {
+      ok: false,
+      retryable: true,
+      message: "inference.local did not return a response.",
+    };
+  }
+
+  const statusMarker = "__NEMOCLAW_HTTP_STATUS__:";
+  const markerIndex = output.lastIndexOf(statusMarker);
+  const body = markerIndex === -1 ? output.trim() : output.slice(0, markerIndex).trim();
+  const statusText =
+    markerIndex === -1 ? "" : output.slice(markerIndex + statusMarker.length).trim();
+  const status = Number.parseInt(statusText, 10);
+
+  if (!Number.isFinite(status)) {
+    return {
+      ok: false,
+      retryable: true,
+      message: "inference.local did not report an HTTP status.",
+    };
+  }
+
+  if (status !== 200) {
+    const detail = compactText(body) || `HTTP ${status}`;
+    return {
+      ok: false,
+      // curl can report `000` (parsed as 0) for transient connection/proxy failures.
+      retryable: [0, 408, 425, 429, 500, 502, 503, 504].includes(status),
+      message: `HTTP ${status}: ${detail}`,
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(body || "{}");
+    if (parsed?.error) {
+      return {
+        ok: false,
+        retryable: false,
+        message: compactText(JSON.stringify(parsed.error)) || "inference.local returned an error.",
+      };
+    }
+    if (Array.isArray(parsed?.choices) && parsed.choices.length > 0) {
+      return { ok: true };
+    }
+  } catch {
+    // handled below
+  }
+
+  return {
+    ok: false,
+    retryable: false,
+    message: `Unexpected inference.local response: ${compactText(body) || "empty body"}`,
+  };
+}
+
+/**
+ * Confirm that sandbox-local `inference.local` can serve the selected local model.
+ *
+ * @param {string | undefined} sandboxName
+ * @param {string} model
+ * @param {string} provider
+ * @param {SandboxProbeRunner} [runCaptureOpenshellImpl]
+ * @returns {SandboxInferenceProbeResult}
+ */
+function verifyLocalSandboxInference(
+  sandboxName,
+  model,
+  provider,
+  runCaptureOpenshellImpl = runCaptureOpenshell,
+) {
+  if (!sandboxName || (provider !== "ollama-local" && provider !== "vllm-local")) {
+    return { ok: true };
+  }
+
+  const providerLabel = provider === "ollama-local" ? "Local Ollama" : "Local vLLM";
+  const payload = JSON.stringify({
+    model,
+    messages: [{ role: "user", content: "Reply with exactly one word: PONG" }],
+    max_tokens: 8,
+  });
+  let lastResult = {
+    ok: false,
+    retryable: false,
+    message: "inference.local did not return a response.",
+  };
+
+  for (let attempt = 1; attempt <= LOCAL_SANDBOX_PROBE_ATTEMPTS; attempt += 1) {
+    const output = runCaptureOpenshellImpl(
+      [
+        "sandbox",
+        "exec",
+        sandboxName,
+        "curl",
+        "-sS",
+        "--max-time",
+        String(LOCAL_SANDBOX_PROBE_MAX_TIME_SECS),
+        "https://inference.local/v1/chat/completions",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        payload,
+        "-o",
+        "-",
+        "-w",
+        "\\n__NEMOCLAW_HTTP_STATUS__:%{http_code}",
+      ],
+      { ignoreError: true },
+    );
+    const result = parseSandboxInferenceProbe(output);
+    if (result.ok) {
+      return { ok: true };
+    }
+    lastResult = result;
+    if (!result.retryable || attempt === LOCAL_SANDBOX_PROBE_ATTEMPTS) {
+      break;
+    }
+    sleep(LOCAL_SANDBOX_PROBE_DELAY_SECS);
+  }
+
+  return {
+    ok: false,
+    message:
+      `${providerLabel} was configured, but inference.local inside sandbox '${sandboxName}' ` +
+      `could not serve model '${model}'. ${lastResult.message}`,
+  };
+}
+
+/**
+ * Persist local-provider sandbox metadata only after the in-sandbox probe succeeds.
+ *
+ * @param {string} sandboxName
+ * @param {string} model
+ * @param {string} provider
+ * @param {string | null} [nimContainer]
+ */
+function finalizeSandboxInferenceSetup(sandboxName, model, provider, nimContainer = null) {
+  const sandboxProbe = verifyLocalSandboxInference(sandboxName, model, provider);
+  if (!sandboxProbe.ok) {
+    console.error(`  ${sandboxProbe.message}`);
+    process.exit(1);
+  }
+
+  const sandboxUpdate = { model, provider };
+  if (nimContainer) {
+    sandboxUpdate.nimContainer = nimContainer;
+  }
+  const updated = registry.updateSandbox(sandboxName, sandboxUpdate);
+  if (!updated) {
+    registry.registerSandbox({
+      name: sandboxName,
+      model,
+      provider,
+      ...(nimContainer ? { nimContainer } : {}),
+    });
+  }
+}
+
+/**
+ * Create the sandbox, finalize sandbox-local inference metadata, then mark the
+ * sandbox step complete once the guard has passed.
+ *
+ * @param {object} options
+ * @param {any} options.gpu
+ * @param {string} options.model
+ * @param {string} options.provider
+ * @param {string | null} options.preferredInferenceApi
+ * @param {string} options.sandboxName
+ * @param {object | null} options.webSearchConfig
+ * @param {string[]} options.selectedMessagingChannels
+ * @param {string | null} options.fromDockerfile
+ * @param {object | null} options.agent
+ * @param {boolean} options.dangerouslySkipPermissions
+ * @param {string | null} [options.nimContainer]
+ * @param {typeof createSandbox} [options.createSandboxImpl]
+ * @param {{ markStepComplete: Function }} [options.onboardSessionImpl]
+ * @param {typeof finalizeSandboxInferenceSetup} [options.finalizeSandboxInferenceSetupImpl]
+ * @returns {Promise<string>}
+ */
+async function createReadySandbox({
+  gpu,
+  model,
+  provider,
+  preferredInferenceApi,
+  sandboxName,
+  webSearchConfig,
+  selectedMessagingChannels,
+  fromDockerfile,
+  agent,
+  dangerouslySkipPermissions,
+  nimContainer = null,
+  createSandboxImpl = createSandbox,
+  onboardSessionImpl = onboardSession,
+  finalizeSandboxInferenceSetupImpl = finalizeSandboxInferenceSetup,
+}) {
+  const createdSandboxName = await createSandboxImpl(
+    gpu,
+    model,
+    provider,
+    preferredInferenceApi,
+    sandboxName,
+    webSearchConfig,
+    selectedMessagingChannels,
+    fromDockerfile,
+    agent,
+    dangerouslySkipPermissions,
+  );
+  finalizeSandboxInferenceSetupImpl(createdSandboxName, model, provider, nimContainer);
+  onboardSessionImpl.markStepComplete("sandbox", {
+    sandboxName: createdSandboxName,
+    provider,
+    model,
+    nimContainer,
+  });
+  return createdSandboxName;
 }
 
 function sandboxExistsInGateway(sandboxName) {
@@ -3359,7 +3612,7 @@ async function setupNim(gpu) {
 
 // eslint-disable-next-line complexity
 async function setupInference(
-  sandboxName,
+  _sandboxName,
   model,
   provider,
   endpointUrl = null,
@@ -3506,7 +3759,6 @@ async function setupInference(
   }
 
   verifyInferenceRoute(provider, model);
-  registry.updateSandbox(sandboxName, { model, provider });
   console.log(`  ✓ Inference route set: ${provider} / ${model}`);
   return { ok: true };
 }
@@ -4584,9 +4836,6 @@ async function onboard(opts = {}) {
         isInferenceRouteReady(provider, model);
       if (resumeInference) {
         skippedStepMessage("inference", `${provider} / ${model}`);
-        if (nimContainer) {
-          registry.updateSandbox(sandboxName, { nimContainer });
-        }
         onboardSession.markStepComplete("inference", {
           sandboxName,
           provider,
@@ -4608,9 +4857,6 @@ async function onboard(opts = {}) {
       if (inferenceResult?.retry === "selection") {
         forceProviderSelection = true;
         continue;
-      }
-      if (nimContainer) {
-        registry.updateSandbox(sandboxName, { nimContainer });
       }
       onboardSession.markStepComplete("inference", { sandboxName, provider, model, nimContainer });
       break;
@@ -4675,7 +4921,7 @@ async function onboard(opts = {}) {
         current.messagingChannels = selectedMessagingChannels;
         return current;
       });
-      sandboxName = await createSandbox(
+      sandboxName = await createReadySandbox({
         gpu,
         model,
         provider,
@@ -4686,8 +4932,8 @@ async function onboard(opts = {}) {
         fromDockerfile,
         agent,
         dangerouslySkipPermissions,
-      );
-      onboardSession.markStepComplete("sandbox", { sandboxName, provider, model, nimContainer });
+        nimContainer,
+      });
     }
 
     if (agent) {
@@ -4784,6 +5030,7 @@ module.exports = {
   copyBuildContextDir,
   classifySandboxCreateFailure,
   createSandbox,
+  createReadySandbox,
   formatEnvAssignment,
   getFutureShellPathHint,
   getGatewayStartEnv,
@@ -4824,6 +5071,8 @@ module.exports = {
   setupMessagingChannels,
   setupNim,
   isInferenceRouteReady,
+  finalizeSandboxInferenceSetup,
+  verifyLocalSandboxInference,
   isOpenclawReady,
   arePolicyPresetsApplied,
   getSuggestedPolicyPresets,
