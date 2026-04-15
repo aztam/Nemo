@@ -28,6 +28,8 @@ export interface GpuDetection {
   nimCapable: boolean;
   unifiedMemory?: boolean;
   spark?: boolean;
+  jetson?: boolean;
+  jetsonClass?: "xavier" | "orin" | "orin-32" | "orin-64" | "thor" | "thor-128";
 }
 
 export interface NimStatus {
@@ -35,6 +37,67 @@ export interface NimStatus {
   healthy?: boolean;
   container: string;
   state?: string;
+}
+
+function getUnifiedMemoryGpuNames(): string[] {
+  const names: string[] = [];
+
+  try {
+    const nameOutput = runCapture(
+      "nvidia-smi --query-gpu=name --format=csv,noheader,nounits",
+      { ignoreError: true },
+    );
+
+    for (const line of (nameOutput || "").split("\n")) {
+      const trimmed = line.trim();
+      if (trimmed) names.push(trimmed);
+    }
+  } catch {
+    /* ignored */
+  }
+
+  if (names.length === 0) {
+    try {
+      const deviceTreeModel = runCapture("cat /proc/device-tree/model", { ignoreError: true });
+      const cleaned = (deviceTreeModel || "").replace(/\0/g, "").trim();
+      if (cleaned) names.push(cleaned);
+    } catch {
+      /* ignored */
+    }
+
+    try {
+      const tegraRelease = runCapture("cat /etc/nv_tegra_release", { ignoreError: true });
+      const cleaned = (tegraRelease || "").trim();
+      if (cleaned) names.push(cleaned);
+    } catch {
+      /* ignored */
+    }
+  }
+
+  return names;
+}
+
+function classifyJetsonDevice(
+  name: string | undefined,
+  totalMemoryMB: number,
+): GpuDetection["jetsonClass"] | undefined {
+  if (!name) return undefined;
+
+  if (/thor/i.test(name)) {
+    return totalMemoryMB >= 120 * 1024 ? "thor-128" : "thor";
+  }
+
+  if (/orin/i.test(name)) {
+    if (totalMemoryMB >= 60 * 1024) return "orin-64";
+    if (totalMemoryMB >= 28 * 1024) return "orin-32";
+    return "orin";
+  }
+
+  if (/xavier/i.test(name)) {
+    return "xavier";
+  }
+
+  return undefined;
 }
 
 export function containerName(sandboxName: string): string {
@@ -87,14 +150,7 @@ export function detectGpu(): GpuDetection | null {
 
   // Fallback: unified-memory NVIDIA devices
   try {
-    const nameOutput = runCapture(
-      "nvidia-smi --query-gpu=name --format=csv,noheader,nounits",
-      { ignoreError: true },
-    );
-    const gpuNames = nameOutput
-      .split("\n")
-      .map((line: string) => line.trim())
-      .filter(Boolean);
+    const gpuNames = getUnifiedMemoryGpuNames();
     const unifiedGpuNames = gpuNames.filter((name: string) =>
       UNIFIED_MEMORY_GPU_TAGS.some((tag) => new RegExp(tag, "i").test(name)),
     );
@@ -107,17 +163,21 @@ export function detectGpu(): GpuDetection | null {
         /* ignored */
       }
       const count = unifiedGpuNames.length;
+      const primaryName = unifiedGpuNames[0];
+      const jetsonClass = classifyJetsonDevice(primaryName, totalMemoryMB);
       const perGpuMB = count > 0 ? Math.floor(totalMemoryMB / count) : totalMemoryMB;
       const isSpark = unifiedGpuNames.some((name: string) => /GB10/i.test(name));
       return {
         type: "nvidia",
-        name: unifiedGpuNames[0],
+        name: primaryName,
         count,
         totalMemoryMB,
         perGpuMB: perGpuMB || totalMemoryMB,
         nimCapable: canRunNimWithMemory(totalMemoryMB),
         unifiedMemory: true,
         spark: isSpark,
+        jetson: !!jetsonClass,
+        jetsonClass,
       };
     }
   } catch {
