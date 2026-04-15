@@ -102,7 +102,7 @@ function getPresetEndpoints(content: string): string[] {
  */
 const MESSAGING_PRESET_NAMES = new Set(["telegram", "discord", "slack"]);
 
-function getMessagingPresetWarning(presetName) {
+function getMessagingPresetWarning(presetName: string) {
   if (!MESSAGING_PRESET_NAMES.has(presetName)) return null;
   const label =
     presetName === "telegram" ? "Telegram" : presetName === "discord" ? "Discord" : "Slack";
