@@ -23,8 +23,9 @@ These files live at `/sandbox/.openclaw/workspace/` and are collectively called 
 | `USER.md` | Stores information about the human the agent assists. |
 | `IDENTITY.md` | Short identity card — name, language, emoji, creature type. |
 | `AGENTS.md` | Behavioral rules, memory conventions, safety guidelines, and session workflow. |
-| `MEMORY.md` | Curated long-term memory distilled from daily notes. |
+| `MEMORY.md` | Memory index table pointing to individual topic files in `memory/topics/`. |
 | `memory/` | Directory of daily note files (`YYYY-MM-DD.md`) for session continuity. |
+| `memory/topics/` | Individual curated memory entries with typed YAML frontmatter. |
 
 ## Where They Live
 
@@ -34,12 +35,15 @@ All workspace files reside inside the sandbox filesystem:
 /sandbox/.openclaw/workspace/
 ├── AGENTS.md
 ├── IDENTITY.md
-├── MEMORY.md
+├── MEMORY.md              ← index table
 ├── SOUL.md
 ├── USER.md
 └── memory/
-    ├── 2026-03-18.md
-    └── 2026-03-19.md
+    ├── 2026-03-18.md      ← daily note
+    ├── 2026-03-19.md
+    └── topics/
+        ├── preferred-editor.md
+        └── api-rate-limits.md
 ```
 
 ## Persistence Behavior
@@ -66,6 +70,10 @@ You can edit them in two ways:
 
 1. **Let the agent do it** — Ask your agent to update its persona, memory, or user context.
 2. **Edit manually** — Use `openshell sandbox shell` to open a terminal inside the sandbox and edit files directly, or use `openshell sandbox upload` to push edited files from your host.
+
+## Memory Index and Topic Files
+
+*Full details in `references/workspace-files.md`.*
 
 Workspace files define your agent's personality, memory, and user context.
 They persist across sandbox restarts but are **permanently deleted** when you run `nemoclaw <name> destroy`.
