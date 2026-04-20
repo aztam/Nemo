@@ -120,8 +120,32 @@ function detectDockerHost(opts = {}) {
   return null;
 }
 
+function detectGatewayBackend(opts = {}) {
+  const env = opts.env ?? process.env;
+  const override = env.NEMOCLAW_GATEWAY_BACKEND;
+  if (override === "vm" || override === "docker") return override;
+
+  const vmAvailable =
+    typeof opts.vmAvailable === "boolean"
+      ? opts.vmAvailable
+      : false; // caller should pass actual detection result
+  const dockerAvailable =
+    typeof opts.dockerAvailable === "boolean"
+      ? opts.dockerAvailable
+      : detectDockerHost(opts) !== null;
+
+  // Default to Docker when available — it is the established, documented
+  // path.  The VM backend (openshell-vm / libkrun microVM) can be opted
+  // into via NEMOCLAW_GATEWAY_BACKEND=vm for environments without Docker
+  // or where a lighter-weight gateway is preferred.
+  if (dockerAvailable) return "docker";
+  if (vmAvailable) return "vm";
+  return "unknown";
+}
+
 export {
   detectDockerHost,
+  detectGatewayBackend,
   findColimaDockerSocket,
   getColimaDockerSocketCandidates,
   getDockerSocketCandidates,
