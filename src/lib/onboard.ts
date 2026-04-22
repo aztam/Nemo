@@ -571,6 +571,106 @@ function getBlueprintMaxOpenshellVersion(rootDir = ROOT) {
   return getBlueprintVersionField("max_openshell_version", rootDir);
 }
 
+/**
+ * Load a named inference profile and router config from blueprint.yaml.
+ * Returns null if the blueprint or profile is missing.
+ */
+function loadBlueprintProfile(profileName, rootDir = ROOT) {
+  try {
+    const YAML = require("yaml");
+    const blueprintPath = path.join(rootDir, "nemoclaw-blueprint", "blueprint.yaml");
+    if (!fs.existsSync(blueprintPath)) return null;
+    const raw = fs.readFileSync(blueprintPath, "utf8");
+    const parsed = YAML.parse(raw);
+    const profile = parsed?.components?.inference?.profiles?.[profileName];
+    if (!profile) return null;
+    const router = parsed?.components?.router || {};
+    return { ...profile, router };
+  } catch {
+    return null;
+  }
+}
+
+const ROUTER_HEALTH_RETRIES = 15;
+const ROUTER_HEALTH_INTERVAL_MS = 2000;
+
+/**
+ * Start the model-router proxy and wait for it to become healthy.
+ * Follows the same pattern as Ollama startup (spawn detached, poll health).
+ * Returns the PID of the child process.
+ */
+async function startModelRouter(routerCfg) {
+  const port = routerCfg.port || 4000;
+  const blueprintDir = path.join(ROOT, "nemoclaw-blueprint");
+  const poolConfigPath = path.join(blueprintDir, routerCfg.pool_config_path || "router/pool-config.yaml");
+  const stateDir = path.join(os.homedir(), ".nemoclaw", "state");
+  const litellmConfigPath = path.join(stateDir, "litellm-proxy.yaml");
+
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const proxyConfigResult = spawnSync(
+    "model-router",
+    ["proxy-config", "--config", poolConfigPath, "--output", litellmConfigPath],
+    { encoding: "utf8", timeout: 30_000, cwd: blueprintDir },
+  );
+  if (proxyConfigResult.status !== 0) {
+    throw new Error(
+      `model-router proxy-config failed: ${proxyConfigResult.stderr || proxyConfigResult.error || "unknown error"}`,
+    );
+  }
+
+  const { buildSubprocessEnv } = require("./subprocess-env");
+  const credEnvVars = {};
+  const credName = routerCfg.credential_env || "NVIDIA_API_KEY";
+  if (process.env[credName]) credEnvVars[credName] = process.env[credName];
+  if (process.env.OPENAI_API_KEY) credEnvVars.OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+  const _providerKey = (process.env.NEMOCLAW_PROVIDER_KEY || "").trim();
+  if (_providerKey) {
+    if (!credEnvVars[credName]) credEnvVars[credName] = _providerKey;
+    if (!credEnvVars.OPENAI_API_KEY) credEnvVars.OPENAI_API_KEY = _providerKey;
+  }
+
+  const child = spawn(
+    "model-router",
+    [
+      "proxy",
+      "--litellm-config", litellmConfigPath,
+      "--router-config", poolConfigPath,
+      "--port", String(port),
+    ],
+    {
+      detached: true,
+      stdio: "ignore",
+      cwd: blueprintDir,
+      env: buildSubprocessEnv(credEnvVars),
+    },
+  );
+  child.unref();
+
+  const pid = child.pid;
+  if (!pid) {
+    throw new Error("Failed to start model-router proxy: no PID returned");
+  }
+
+  const http = require("http");
+  for (let attempt = 0; attempt < ROUTER_HEALTH_RETRIES; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, ROUTER_HEALTH_INTERVAL_MS));
+    const healthy = await new Promise((resolve) => {
+      http
+        .get(`http://127.0.0.1:${port}/health`, (res) => resolve(res.statusCode >= 200 && res.statusCode < 300))
+        .on("error", () => resolve(false));
+    });
+    if (healthy) return pid;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    // already dead
+  }
+  throw new Error(
+    `Model router failed to become healthy on port ${port} after ${ROUTER_HEALTH_RETRIES} attempts`,
+  );
+
 // ── Base image digest resolution ────────────────────────────────
 // Pulls the sandbox-base image from GHCR and inspects it to get the
 // actual repo digest. This avoids the registry mismatch that broke
@@ -2614,11 +2714,12 @@ function getNonInteractiveProvider() {
     "custom",
     "nim-local",
     "vllm",
+    "routed",
   ]);
   if (!validProviders.has(normalized)) {
     console.error(`  Unsupported NEMOCLAW_PROVIDER: ${providerKey}`);
     console.error(
-      "  Valid values: build, openai, anthropic, anthropicCompatible, gemini, ollama, custom, nim-local, vllm",
+      "  Valid values: build, openai, anthropic, anthropicCompatible, gemini, ollama, custom, nim-local, vllm, routed",
     );
     process.exit(1);
   }
@@ -4117,6 +4218,12 @@ async function setupNim(gpu) {
       label: "Local vLLM [experimental] — running",
     });
   }
+  // Model Router: complexity-based routing via blueprint config
+  const blueprintRouterCfg = loadBlueprintProfile("routed");
+  if (blueprintRouterCfg && blueprintRouterCfg.router?.enabled === true) {
+    options.push({ key: "routed", label: "Model Router (complexity-based routing)" });
+  }
+
   // On macOS without Ollama, offer to install it
   if (!hasOllama && process.platform === "darwin") {
     options.push({ key: "install-ollama", label: "Install Ollama (macOS)" });
@@ -4772,6 +4879,57 @@ async function setupNim(gpu) {
         }
         preferredInferenceApi = "openai-completions";
         break;
+      } else if (selected.key === "routed") {
+        const bp = loadBlueprintProfile("routed");
+        if (!bp || bp.router?.enabled !== true) {
+          console.error("  Router is not enabled in nemoclaw-blueprint/blueprint.yaml.");
+          if (isNonInteractive()) process.exit(1);
+          continue selectionLoop;
+        }
+        credentialEnv = bp.credential_env || "OPENAI_API_KEY";
+        const _providerKeyHint = (process.env.NEMOCLAW_PROVIDER_KEY || "").trim();
+        if (_providerKeyHint && !process.env[credentialEnv]) {
+          process.env[credentialEnv] = _providerKeyHint;
+        }
+        if (isNonInteractive()) {
+          if (!process.env[credentialEnv] && !bp.credential_default) {
+            console.error(
+              `  ${credentialEnv} (or NEMOCLAW_PROVIDER_KEY) is required for Model Router in non-interactive mode.`,
+            );
+            process.exit(1);
+          }
+        } else {
+          if (!process.env[credentialEnv] && !bp.credential_default) {
+            await ensureNamedCredential(credentialEnv, "Model Router API key", null);
+          }
+        }
+        console.log("  Starting model router...");
+        try {
+          const routerPid = await startModelRouter(bp.router);
+          const routerPort = bp.router.port || 4000;
+          console.log(`  ✓ Model router started (PID ${routerPid}) on port ${routerPort}`);
+          onboardSession.updateSession((current) => {
+            current.routerPid = routerPid;
+            return current;
+          });
+        } catch (err) {
+          console.error(`  ✗ Failed to start model router: ${err.message}`);
+          if (isNonInteractive()) process.exit(1);
+          console.log("  Returning to provider selection.");
+          console.log("");
+          continue selectionLoop;
+        }
+        provider = bp.provider_name || "nvidia-router";
+        model = bp.model;
+        const { HOST_GATEWAY_URL } = require("./local-inference");
+        endpointUrl = bp.endpoint || "";
+        if (endpointUrl.match(/localhost|127\.0\.0\.1/)) {
+          const u = new URL(endpointUrl);
+          endpointUrl = `${HOST_GATEWAY_URL}:${u.port}${u.pathname}`;
+        }
+        preferredInferenceApi = "openai-completions";
+        console.log(`  ✓ Using Model Router: ${provider} / ${model}`);
+        break;
       }
     }
   }
@@ -4946,6 +5104,18 @@ async function setupInference(
       console.error(`  ${probe.message}`);
       process.exit(1);
     }
+  } else {
+    // Blueprint profile provider (e.g., nvidia-router for the routed profile).
+    // Same pattern as vllm-local: upsert the provider and set the inference route.
+    const credentialValue = hydrateCredentialEnv(credentialEnv);
+    const env = credentialEnv && credentialValue ? { [credentialEnv]: credentialValue } : {};
+    const providerResult = upsertProvider(provider, "openai", credentialEnv, endpointUrl, env);
+    if (!providerResult.ok) {
+      console.error(`  ${providerResult.message}`);
+      process.exit(providerResult.status || 1);
+    }
+    const inferenceArgs = ["inference", "set", "--no-verify", "--provider", provider, "--model", model];
+    runOpenshell(inferenceArgs);
   }
 
   verifyInferenceRoute(provider, model);
