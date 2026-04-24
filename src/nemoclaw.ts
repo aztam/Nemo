@@ -1397,6 +1397,14 @@ async function sandboxConnect(sandboxName, { dangerouslySkipPermissions = false 
   const effectiveSkipPerms = dangerouslySkipPermissions || sb?.dangerouslySkipPermissions;
   if (effectiveSkipPerms) {
     printDangerouslySkipPermissionsWarning();
+    const policies = require("./lib/policies");
+    try {
+      policies.applyPermissivePolicy(sandboxName);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`  Failed to apply permissive policy: ${message}`);
+      process.exit(1);
+    }
     shields.shieldsDownPermanent(sandboxName);
   }
   checkAndRecoverSandboxProcesses(sandboxName);
@@ -1819,7 +1827,19 @@ async function sandboxPolicyAdd(sandboxName, args = []) {
     if (confirm.toLowerCase() === "n") return;
   }
 
-  policies.applyPreset(sandboxName, answer);
+  try {
+    const applied = policies.applyPreset(sandboxName, answer);
+    if (applied === false) {
+      console.error(
+        `  Failed to apply policy preset '${answer}' to sandbox '${sandboxName}'.`,
+      );
+      process.exit(1);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`  Failed to apply policy preset: ${message}`);
+    process.exit(1);
+  }
 }
 
 function sandboxPolicyList(sandboxName) {

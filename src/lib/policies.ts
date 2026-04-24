@@ -275,16 +275,26 @@ function removePresetFromPolicy(currentPolicy, presetEntries) {
   return YAML.stringify(current);
 }
 
-function removePreset(sandboxName, presetName) {
-  // Guard against truncated sandbox names — WSL can truncate hyphenated
-  // names during argument parsing, e.g. "my-assistant" → "m"
-  const isRfc1123Label = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(sandboxName);
-  if (!sandboxName || sandboxName.length > 63 || !isRfc1123Label) {
-    throw new Error(
-      `Invalid or truncated sandbox name: '${sandboxName}'. ` +
-        `Names must be 1-63 chars, lowercase alphanumeric, with optional internal hyphens.`,
-    );
+function validateSandboxName(sandboxName) {
+  const safeSandboxNameRe = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+  if (
+    !sandboxName ||
+    sandboxName.length > 63 ||
+    !safeSandboxNameRe.test(sandboxName) ||
+    sandboxName.includes("..")
+  ) {
+    throw new Error(`Invalid sandbox name: ${JSON.stringify(sandboxName)}`);
   }
+}
+
+function readCurrentPolicy(sandboxName) {
+  const result = run(buildPolicyGetCommand(sandboxName), { ignoreError: true, suppressOutput: true });
+  if (result.status !== 0) return null;
+  return String(result.stdout || "").trim();
+}
+
+function removePreset(sandboxName, presetName) {
+  validateSandboxName(sandboxName);
 
   const presetContent = loadPreset(presetName);
   if (!presetContent) {
@@ -398,15 +408,7 @@ function selectForRemoval(items, { applied = [] } = {}) {
 }
 
 function applyPreset(sandboxName, presetName, _options = {}) {
-  // Guard against truncated sandbox names — WSL can truncate hyphenated
-  // names during argument parsing, e.g. "my-assistant" → "m"
-  const isRfc1123Label = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(sandboxName);
-  if (!sandboxName || sandboxName.length > 63 || !isRfc1123Label) {
-    throw new Error(
-      `Invalid or truncated sandbox name: '${sandboxName}'. ` +
-        `Names must be 1-63 chars, lowercase alphanumeric, with optional internal hyphens.`,
-    );
-  }
+  validateSandboxName(sandboxName);
 
   const presetContent = loadPreset(presetName);
   if (!presetContent) {
@@ -420,15 +422,12 @@ function applyPreset(sandboxName, presetName, _options = {}) {
     return false;
   }
 
-  // Get current policy YAML from sandbox
-  let rawPolicy = "";
-  try {
-    rawPolicy = runCapture(buildPolicyGetCommand(sandboxName), { ignoreError: true });
-  } catch {
-    /* ignored */
+  const currentPolicyRaw = readCurrentPolicy(sandboxName);
+  if (currentPolicyRaw === null) {
+    console.error(`  Failed to read current policy for sandbox: ${sandboxName}`);
+    return false;
   }
-
-  const currentPolicy = parseCurrentPolicy(rawPolicy);
+  const currentPolicy = parseCurrentPolicy(currentPolicyRaw);
   const merged = mergePresetIntoPolicy(currentPolicy, presetEntries);
 
   const endpoints = getPresetEndpoints(presetContent);
@@ -616,13 +615,7 @@ function resolvePermissivePolicyPath(sandboxName) {
 }
 
 function applyPermissivePolicy(sandboxName) {
-  const isRfc1123Label = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(sandboxName);
-  if (!sandboxName || sandboxName.length > 63 || !isRfc1123Label) {
-    throw new Error(
-      `Invalid or truncated sandbox name: '${sandboxName}'. ` +
-        `Names must be 1-63 chars, lowercase alphanumeric, with optional internal hyphens.`,
-    );
-  }
+  validateSandboxName(sandboxName);
 
   const policyPath = resolvePermissivePolicyPath(sandboxName);
   if (!fs.existsSync(policyPath)) {
