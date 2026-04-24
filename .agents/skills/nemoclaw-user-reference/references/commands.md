@@ -535,7 +535,7 @@ $ nemoclaw my-assistant snapshot restore 2026-04-21T07-35-55-987Z
 $ nemoclaw my-assistant snapshot restore v3 --to my-assistant-clone
 ```
 
-### `openshell term`
+## `openshell term`
 
 Open the OpenShell TUI to monitor sandbox activity and approve network egress requests.
 Run this on the host where the sandbox is running.
@@ -583,6 +583,16 @@ This command remains as a compatibility alias to `nemoclaw onboard`.
 
 ```console
 $ nemoclaw setup-spark
+```
+
+### `nemoclaw setup-jetson`
+
+Set up NemoClaw on NVIDIA Jetson devices (Orin Nano, Orin NX, AGX Orin, Xavier).
+This command configures the NVIDIA container runtime for Docker and applies iptables-legacy fixes required by Jetson's Tegra kernel.
+Run with `sudo` on the Jetson host.
+
+```console
+$ sudo nemoclaw setup-jetson
 ```
 
 ### `nemoclaw debug`
