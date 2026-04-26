@@ -49,6 +49,7 @@ const {
 } = require("./lib/credentials");
 const registry = require("./lib/registry");
 import type { SandboxEntry } from "./lib/registry";
+const metrics = require("./lib/metrics");
 const nim = require("./lib/nim");
 const policies = require("./lib/policies");
 const shields = require("./lib/shields");
@@ -1046,21 +1047,70 @@ function buildOnboardCommandDeps(args: string[]) {
   };
 }
 
+function shouldRecordOnboardLifecycle(args: string[]): boolean {
+  return !args.includes("--help") && !args.includes("-h");
+}
+
+async function runWithOnboardMetrics(
+  args: string[],
+  command: string,
+  runCommand: () => Promise<void>,
+): Promise<void> {
+  const shouldRecord = shouldRecordOnboardLifecycle(args);
+  let completeRecorded = false;
+  const recordComplete = (status: "success" | "failed"): void => {
+    completeRecorded = true;
+    metrics.recordMetricEvent("onboard_complete", { command, status });
+  };
+  const recordCompleteOnExit = (code: number): void => {
+    if (shouldRecord && !completeRecorded) {
+      recordComplete(code === 0 ? "success" : "failed");
+    }
+  };
+
+  if (shouldRecord) {
+    metrics.recordMetricEvent("onboard_start", {
+      command,
+      data: { nonInteractive: args.includes("--non-interactive") },
+    });
+    process.once("exit", recordCompleteOnExit);
+  }
+  try {
+    await runCommand();
+    if (shouldRecord) {
+      process.removeListener("exit", recordCompleteOnExit);
+      recordComplete("success");
+    }
+  } catch (error) {
+    if (shouldRecord) {
+      process.removeListener("exit", recordCompleteOnExit);
+      recordComplete("failed");
+    }
+    throw error;
+  }
+}
+
 async function onboard(args: string[]): Promise<void> {
-  await runOnboardCommand(buildOnboardCommandDeps(args));
+  await runWithOnboardMetrics(args, "onboard", async () => {
+    await runOnboardCommand(buildOnboardCommandDeps(args));
+  });
 }
 
 async function setup(args: string[] = []): Promise<void> {
-  await runDeprecatedOnboardAliasCommand({
-    ...buildOnboardCommandDeps(args),
-    kind: "setup",
+  await runWithOnboardMetrics(args, "setup", async () => {
+    await runDeprecatedOnboardAliasCommand({
+      ...buildOnboardCommandDeps(args),
+      kind: "setup",
+    });
   });
 }
 
 async function setupSpark(args: string[] = []): Promise<void> {
-  await runDeprecatedOnboardAliasCommand({
-    ...buildOnboardCommandDeps(args),
-    kind: "setup-spark",
+  await runWithOnboardMetrics(args, "setup-spark", async () => {
+    await runDeprecatedOnboardAliasCommand({
+      ...buildOnboardCommandDeps(args),
+      kind: "setup-spark",
+    });
   });
 }
 
@@ -1168,6 +1218,39 @@ function uninstall(args: string[]) {
     error: console.error,
     exit: (code: number) => process.exit(code),
   });
+}
+
+function statsCommand(args: string[], sandboxName?: string): void {
+  const reset = args.includes("--reset");
+  const unknownArgs = args.filter((arg) => arg !== "--reset");
+  if (unknownArgs.length > 0) {
+    const usage = sandboxName ? `nemoclaw ${sandboxName} stats` : "nemoclaw stats [--reset]";
+    console.error(`  Unknown stats argument(s): ${unknownArgs.join(", ")}`);
+    console.error(`  Usage: ${usage}`);
+    process.exit(1);
+  }
+  if (sandboxName && reset) {
+    console.error("  --reset is only supported on global stats.");
+    console.error("  Usage: nemoclaw stats --reset");
+    process.exit(1);
+  }
+
+  const metricsFile = metrics.getMetricsFile();
+  if (reset) {
+    try {
+      metrics.resetMetricEvents(metricsFile);
+      console.log(`  Metrics reset: ${metricsFile}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`  Failed to reset metrics: ${message}`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  const readResult = metrics.readMetricEvents(metricsFile);
+  const summary = metrics.summarizeMetricEvents(readResult, sandboxName);
+  console.log(metrics.formatMetricSummary(summary, metricsFile));
 }
 
 async function credentialsCommand(args: string[]): Promise<void> {
@@ -1575,6 +1658,12 @@ async function sandboxConnect(
     cwd: ROOT,
     env: process.env,
   });
+  metrics.recordMetricEvent("sandbox_connect", {
+    sandbox: sandboxName,
+    command: "connect",
+    status: result.status === 0 ? "success" : "failed",
+    data: result.signal ? { signal: result.signal } : undefined,
+  });
   exitWithSpawnResult(result);
 }
 
@@ -1866,6 +1955,12 @@ async function sandboxPolicyAdd(sandboxName: string, args: string[] = []): Promi
   }
 
   policies.applyPreset(sandboxName, answer);
+  metrics.recordMetricEvent("policy_apply", {
+    sandbox: sandboxName,
+    command: "policy-add",
+    status: "success",
+    data: { preset: answer },
+  });
 }
 
 function sandboxPolicyList(sandboxName: string) {
@@ -2411,6 +2506,12 @@ async function sandboxDestroy(sandboxName: string, args: string[] = []): Promise
   if (alreadyGone) {
     console.log(`  Sandbox '${sandboxName}' was already absent from the live gateway.`);
   }
+  metrics.recordMetricEvent("sandbox_destroy", {
+    sandbox: sandboxName,
+    command: "destroy",
+    status: "success",
+    data: { alreadyGone },
+  });
   console.log(`  ${G}✓${R} Sandbox '${sandboxName}' destroyed`);
 }
 
@@ -3618,6 +3719,9 @@ const [cmd, ...args] = process.argv.slice(2);
       case "debug":
         debug(args);
         break;
+      case "stats":
+        statsCommand(args);
+        break;
       case "uninstall":
         uninstall(args);
         break;
@@ -3686,6 +3790,9 @@ const [cmd, ...args] = process.argv.slice(2);
         break;
       case "logs":
         sandboxLogs(cmd, actionArgs.includes("--follow"));
+        break;
+      case "stats":
+        statsCommand(actionArgs, cmd);
         break;
       case "policy-add":
         await sandboxPolicyAdd(cmd, actionArgs);
@@ -3876,7 +3983,7 @@ const [cmd, ...args] = process.argv.slice(2);
       default:
         console.error(`  Unknown action: ${action}`);
         console.error(
-          `  Valid actions: connect, status, logs, policy-add, policy-remove, policy-list, skill, snapshot, rebuild, shields, config, channels, gateway-token, destroy`,
+          `  Valid actions: connect, status, logs, stats, policy-add, policy-remove, policy-list, skill, snapshot, rebuild, shields, config, channels, gateway-token, destroy`,
         );
         process.exit(1);
     }

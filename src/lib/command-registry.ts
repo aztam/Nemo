@@ -57,7 +57,7 @@ export const GROUP_ORDER: readonly CommandGroup[] = [
 ] as const;
 
 /**
- * All 46 CLI commands. This is the single source of truth.
+ * All 48 CLI commands. This is the single source of truth.
  *
  * The order within each group matches the current help() display order.
  */
@@ -92,6 +92,12 @@ export const COMMANDS: readonly CommandDef[] = [
   {
     usage: "nemoclaw <name> status",
     description: "Sandbox health + NIM status",
+    group: "Sandbox Management",
+    scope: "sandbox",
+  },
+  {
+    usage: "nemoclaw <name> stats",
+    description: "Show usage metrics for one sandbox",
     group: "Sandbox Management",
     scope: "sandbox",
   },
@@ -315,6 +321,13 @@ export const COMMANDS: readonly CommandDef[] = [
     usage: "nemoclaw debug",
     description: "Collect diagnostics for bug reports",
     flags: "[--quick] [--sandbox NAME]",
+    group: "Troubleshooting",
+    scope: "global",
+  },
+  {
+    usage: "nemoclaw stats",
+    description: "Show local usage metrics",
+    flags: "[--reset]",
     group: "Troubleshooting",
     scope: "global",
   },

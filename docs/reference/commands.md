@@ -278,6 +278,16 @@ The command also tails `/tmp/gateway.log` inside the default sandbox and flags T
 $ nemoclaw my-assistant status
 ```
 
+### `nemoclaw <name> stats`
+
+Show local usage metrics for one sandbox.
+The command reads `~/.nemoclaw/metrics.jsonl`, filters events tagged with the sandbox name, and prints counts by event type and status.
+Metrics are local-only and are not uploaded.
+
+```console
+$ nemoclaw my-assistant stats
+```
+
 ### `nemoclaw <name> logs`
 
 View sandbox logs.
@@ -645,6 +655,22 @@ Show the sandbox list and the status of host auxiliary services (for example clo
 
 ```console
 $ nemoclaw status
+```
+
+### `nemoclaw stats`
+
+Show local usage metrics recorded by the NemoClaw CLI.
+Metrics are appended to `~/.nemoclaw/metrics.jsonl` as JSONL and stay on the host.
+The initial event set tracks onboarding lifecycle, sandbox connections, sandbox destroys, and policy preset applications.
+
+```console
+$ nemoclaw stats
+```
+
+Clear the local metrics file:
+
+```console
+$ nemoclaw stats --reset
 ```
 
 ### `nemoclaw setup`

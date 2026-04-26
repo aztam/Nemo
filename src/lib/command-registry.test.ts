@@ -17,10 +17,10 @@ import type { CommandDef } from "./command-registry";
 
 describe("command-registry", () => {
   describe("COMMANDS array", () => {
-    it("should contain exactly 47 commands", () => {
-      // 23 global (18 visible + 5 hidden help/version aliases)
+    it("should contain exactly 48 commands", () => {
+      // 24 global (19 visible + 5 hidden help/version aliases)
       // 24 sandbox (18 visible + 6 hidden shields/config)
-      expect(COMMANDS).toHaveLength(47);
+      expect(COMMANDS).toHaveLength(48);
     });
 
     it("should have no duplicate usage strings", () => {
@@ -39,9 +39,9 @@ describe("command-registry", () => {
   });
 
   describe("globalCommands()", () => {
-    it("should return exactly 23 entries", () => {
-      // 18 visible + 5 hidden (help, --help, -h, --version, -v)
-      expect(globalCommands()).toHaveLength(23);
+    it("should return exactly 24 entries", () => {
+      // 19 visible + 5 hidden (help, --help, -h, --version, -v)
+      expect(globalCommands()).toHaveLength(24);
     });
 
     it("every entry has scope global", () => {
@@ -65,10 +65,10 @@ describe("command-registry", () => {
   });
 
   describe("visibleCommands()", () => {
-    it("should exclude 11 hidden commands (36 visible)", () => {
+    it("should exclude 11 hidden commands (37 visible)", () => {
       // 5 hidden global (help, --help, -h, --version, -v) +
       // 6 hidden sandbox (shields×3, config×3)
-      expect(visibleCommands()).toHaveLength(36);
+      expect(visibleCommands()).toHaveLength(37);
     });
 
     it("no visible command has hidden=true", () => {
@@ -138,7 +138,7 @@ describe("command-registry", () => {
   });
 
   describe("globalCommandTokens()", () => {
-    it("returns the exact set of 20 tokens matching the old GLOBAL_COMMANDS", () => {
+    it("returns the exact set of 21 tokens matching the old GLOBAL_COMMANDS", () => {
       const tokens = globalCommandTokens();
       const expected = new Set([
         "onboard",
@@ -151,6 +151,7 @@ describe("command-registry", () => {
         "tunnel",
         "status",
         "debug",
+        "stats",
         "uninstall",
         "credentials",
         "backup-all",
@@ -175,6 +176,7 @@ describe("command-registry", () => {
         "connect",
         "status",
         "logs",
+        "stats",
         "policy-add",
         "policy-remove",
         "policy-list",
