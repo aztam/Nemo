@@ -57,7 +57,7 @@ export const GROUP_ORDER: readonly CommandGroup[] = [
 ] as const;
 
 /**
- * All 48 CLI commands. This is the single source of truth.
+ * All 49 CLI commands. This is the single source of truth.
  *
  * The order within each group matches the current help() display order.
  */
