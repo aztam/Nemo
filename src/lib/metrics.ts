@@ -16,6 +16,16 @@ export type MetricEventName =
 
 export type MetricStatus = "success" | "failed";
 
+const METRIC_EVENT_NAMES = new Set<string>([
+  "onboard_start",
+  "onboard_complete",
+  "sandbox_connect",
+  "sandbox_destroy",
+  "policy_apply",
+]);
+
+const METRIC_STATUSES = new Set<string>(["success", "failed"]);
+
 export interface MetricEvent {
   time: string;
   event: MetricEventName;
@@ -55,7 +65,19 @@ export function getMetricsFile(home = process.env.HOME || os.homedir()): string 
 function isMetricEvent(value: unknown): value is MetricEvent {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Partial<MetricEvent>;
-  return typeof candidate.time === "string" && typeof candidate.event === "string";
+  if (typeof candidate.time !== "string" || typeof candidate.event !== "string") {
+    return false;
+  }
+  if (!METRIC_EVENT_NAMES.has(candidate.event)) {
+    return false;
+  }
+  if (
+    candidate.status !== undefined &&
+    (typeof candidate.status !== "string" || !METRIC_STATUSES.has(candidate.status))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function increment(counts: Record<string, number>, key: string): void {

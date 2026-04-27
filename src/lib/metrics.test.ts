@@ -105,6 +105,12 @@ describe("metrics", () => {
         JSON.stringify({ time: "2026-04-26T00:00:00.000Z", event: "policy_apply" }),
         "{not-json",
         JSON.stringify({ event: "missing-time" }),
+        JSON.stringify({ time: "2026-04-26T00:00:01.000Z", event: "unknown_event" }),
+        JSON.stringify({
+          time: "2026-04-26T00:00:02.000Z",
+          event: "sandbox_connect",
+          status: "unknown",
+        }),
         "",
       ].join("\n"),
     );
@@ -113,9 +119,9 @@ describe("metrics", () => {
     const summary = summarizeMetricEvents(read);
 
     expect(read.events).toHaveLength(1);
-    expect(read.invalidLines).toBe(2);
-    expect(summary.invalidLines).toBe(2);
-    expect(formatMetricSummary(summary, filePath)).toContain("Ignored malformed lines: 2");
+    expect(read.invalidLines).toBe(4);
+    expect(summary.invalidLines).toBe(4);
+    expect(formatMetricSummary(summary, filePath)).toContain("Ignored malformed lines: 4");
   });
 
   it("resets the metrics file", () => {
