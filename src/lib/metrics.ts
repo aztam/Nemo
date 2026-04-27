@@ -42,6 +42,12 @@ export interface MetricSummary {
   sandbox?: string;
 }
 
+/**
+ * Resolve the local JSONL metrics file for the current user.
+ *
+ * Metrics are intentionally local-only and live beside other NemoClaw user
+ * state so operators can inspect or delete them without contacting a service.
+ */
 export function getMetricsFile(home = process.env.HOME || os.homedir()): string {
   return path.join(home || "/tmp", ".nemoclaw", "metrics.jsonl");
 }
@@ -56,6 +62,20 @@ function increment(counts: Record<string, number>, key: string): void {
   counts[key] = (counts[key] ?? 0) + 1;
 }
 
+function ensureOwnerOnlyMetricsFile(filePath: string): void {
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Metrics are best-effort; command execution should not fail on chmod.
+  }
+}
+
+/**
+ * Append one timestamped metric event to the local metrics stream.
+ *
+ * Returns false when metrics cannot be written so callers can keep their
+ * primary CLI behavior best-effort and non-blocking.
+ */
 export function recordMetricEvent(
   event: MetricEventName,
   options: Omit<Partial<MetricEvent>, "event" | "time"> = {},
@@ -70,12 +90,19 @@ export function recordMetricEvent(
     const filePath = getMetricsFile();
     ensureConfigDir(path.dirname(filePath));
     fs.appendFileSync(filePath, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    ensureOwnerOnlyMetricsFile(filePath);
     return true;
   } catch {
     return false;
   }
 }
 
+/**
+ * Read metric events from JSONL, preserving malformed-line counts.
+ *
+ * A corrupt metrics file should not break `nemoclaw stats`; invalid lines are
+ * counted and skipped so operators can still inspect valid history.
+ */
 export function readMetricEvents(filePath = getMetricsFile()): MetricReadResult {
   let text = "";
   try {
@@ -103,11 +130,21 @@ export function readMetricEvents(filePath = getMetricsFile()): MetricReadResult 
   return { events, invalidLines };
 }
 
+/**
+ * Clear the local metrics stream while preserving the metrics file location.
+ */
 export function resetMetricEvents(filePath = getMetricsFile()): void {
   ensureConfigDir(path.dirname(filePath));
   fs.writeFileSync(filePath, "", { mode: 0o600 });
+  ensureOwnerOnlyMetricsFile(filePath);
 }
 
+/**
+ * Aggregate raw metric events into counts used by the CLI stats view.
+ *
+ * When a sandbox name is supplied, only matching sandbox-scoped events are
+ * included while the malformed-line count remains global to the source file.
+ */
 export function summarizeMetricEvents(
   readResult: MetricReadResult,
   sandbox?: string,
@@ -153,6 +190,9 @@ function displayPath(filePath: string): string {
   return filePath;
 }
 
+/**
+ * Render a human-readable CLI report for aggregated metric events.
+ */
 export function formatMetricSummary(summary: MetricSummary, filePath = getMetricsFile()): string {
   const lines: string[] = [];
   const title = summary.sandbox

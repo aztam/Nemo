@@ -1661,8 +1661,10 @@ async function sandboxConnect(
   metrics.recordMetricEvent("sandbox_connect", {
     sandbox: sandboxName,
     command: "connect",
-    status: result.status === 0 ? "success" : "failed",
-    data: result.signal ? { signal: result.signal } : undefined,
+    data: {
+      exitCode: result.status,
+      signal: result.signal ?? null,
+    },
   });
   exitWithSpawnResult(result);
 }
@@ -1954,13 +1956,16 @@ async function sandboxPolicyAdd(sandboxName: string, args: string[] = []): Promi
     if (confirm.toLowerCase() === "n") return;
   }
 
-  policies.applyPreset(sandboxName, answer);
+  const presetApplied = policies.applyPreset(sandboxName, answer);
   metrics.recordMetricEvent("policy_apply", {
     sandbox: sandboxName,
     command: "policy-add",
-    status: "success",
+    status: presetApplied ? "success" : "failed",
     data: { preset: answer },
   });
+  if (!presetApplied) {
+    process.exit(1);
+  }
 }
 
 function sandboxPolicyList(sandboxName: string) {

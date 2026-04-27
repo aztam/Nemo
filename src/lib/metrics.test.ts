@@ -14,7 +14,7 @@ import {
   recordMetricEvent,
   resetMetricEvents,
   summarizeMetricEvents,
-} from "./metrics";
+} from "../../dist/lib/metrics";
 
 const originalHome = process.env.HOME;
 let tmpDir: string;
@@ -51,6 +51,20 @@ describe("metrics", () => {
       command: "connect",
       status: "success",
     });
+  });
+
+  it("tightens existing metrics file permissions after recording", () => {
+    const filePath = getMetricsFile();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, "", { mode: 0o666 });
+    fs.chmodSync(filePath, 0o666);
+
+    recordMetricEvent("sandbox_connect", {
+      sandbox: "alpha",
+      command: "connect",
+    });
+
+    expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
   });
 
   it("summarizes events globally and by sandbox", () => {
@@ -116,5 +130,17 @@ describe("metrics", () => {
 
     expect(fs.readFileSync(getMetricsFile(), "utf8")).toBe("");
     expect(readMetricEvents().events).toHaveLength(0);
+  });
+
+  it("tightens existing metrics file permissions after reset", () => {
+    const filePath = getMetricsFile();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, "old\n", { mode: 0o666 });
+    fs.chmodSync(filePath, 0o666);
+
+    resetMetricEvents(filePath);
+
+    expect(fs.readFileSync(filePath, "utf8")).toBe("");
+    expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
   });
 });
