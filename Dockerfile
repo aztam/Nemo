@@ -234,9 +234,9 @@ ARG NEMOCLAW_DISCORD_GUILDS_B64=e30=
 # since terminal-based pairing is impossible in those contexts.
 # Default: "0" (device auth enabled for local deployments — secure by default).
 ARG NEMOCLAW_DISABLE_DEVICE_AUTH=0
-# Unique per build — busts the Docker cache for the token-injection layer
-# so each image gets a fresh gateway auth token.
-# Pass --build-arg NEMOCLAW_BUILD_ID=$(date +%s) to bust the cache.
+# Unique per build, available as an env var in subsequent layers. Pass
+# --build-arg NEMOCLAW_BUILD_ID=$(date +%s) to force a rebuild when needed.
+# Gateway auth token is generated at container startup by the entrypoint.
 ARG NEMOCLAW_BUILD_ID=default
 # Sandbox egress proxy host/port. Defaults match the OpenShell-injected
 # gateway (10.200.0.1:3128). Operators on non-default networks can override
@@ -276,10 +276,11 @@ ENV NEMOCLAW_MODEL=${NEMOCLAW_MODEL} \
 WORKDIR /sandbox
 USER sandbox
 
-# Write openclaw.json with gateway config and a placeholder auth token.
-# The real token is injected in a later layer (see "Inject gateway auth
-# token" below) so this expensive layer stays cached across builds.
+# Write openclaw.json with gateway config but WITHOUT the real auth token.
+# The gateway auth token is generated at container startup by the entrypoint
+# and injected into openclaw.json (root mode) or delivered via env var (non-root).
 # Build args (NEMOCLAW_MODEL, CHAT_UI_URL) customize per deployment.
+# See: scripts/nemoclaw-start.sh inject_gateway_token() / export_gateway_token()
 #
 # Temporary workaround for NemoClaw#1738: the OpenClaw Discord extension's
 # gateway uses `ws` (via @buape/carbon), which ignores HTTPS_PROXY/HTTP_PROXY
@@ -291,25 +292,22 @@ USER sandbox
 # the OpenShell proxy. Mirror of the Telegram treatment immediately below.
 # Remove once OpenClaw lands an env-var-honouring fix for the Discord
 # gateway equivalent to openclaw/openclaw#62878 (Slack Socket Mode).
-# Generate openclaw.json from environment variables. Config generation logic
-# lives in scripts/generate-openclaw-config.py — see that file for the full
-# list of env vars and derivation rules.
+# Config generation logic lives in scripts/generate-openclaw-config.py —
+# see that file for the full list of env vars and derivation rules.
 RUN python3 /usr/local/lib/nemoclaw/generate-openclaw-config.py
 
 # Install NemoClaw plugin into OpenClaw
 RUN openclaw doctor --fix > /dev/null 2>&1 || true \
     && openclaw plugins install /opt/nemoclaw > /dev/null 2>&1 || true
 
-# Inject gateway auth token into openclaw.json.
-# NEMOCLAW_BUILD_ID busts the Docker cache so each image gets a unique token.
-# This is the ONLY layer that rebuilds on every build — the expensive
-# doctor/plugins layer above stays cached.
-# openclaw doctor --fix may auto-generate a token; this overwrites it.
-RUN NEMOCLAW_BUILD_ID="${NEMOCLAW_BUILD_ID}" python3 -c "\
-import json, os, secrets; \
+# SECURITY: Clear any gateway auth token that openclaw doctor/plugins may have
+# auto-generated. The real token is injected at container startup by the
+# entrypoint (inject_gateway_token / export_gateway_token).
+RUN python3 -c "\
+import json, os; \
 path = os.path.expanduser('~/.openclaw/openclaw.json'); \
 cfg = json.load(open(path)); \
-cfg.setdefault('gateway', {}).setdefault('auth', {})['token'] = secrets.token_hex(32); \
+cfg.setdefault('gateway', {}).setdefault('auth', {})['token'] = ''; \
 json.dump(cfg, open(path, 'w'), indent=2); \
 os.chmod(path, 0o600)"
 
