@@ -17,10 +17,10 @@ import type { CommandDef } from "./command-registry";
 
 describe("command-registry", () => {
   describe("COMMANDS array", () => {
-    it("should contain exactly 47 commands", () => {
-      // 23 global (18 visible + 5 hidden help/version aliases)
-      // 24 sandbox (18 visible + 6 hidden shields/config)
-      expect(COMMANDS).toHaveLength(47);
+    it("should contain exactly 49 commands", () => {
+      // 24 global (19 visible + 5 hidden help/version aliases)
+      // 25 sandbox (19 visible + 6 hidden shields/config)
+      expect(COMMANDS).toHaveLength(49);
     });
 
     it("should have no duplicate usage strings", () => {
@@ -39,9 +39,9 @@ describe("command-registry", () => {
   });
 
   describe("globalCommands()", () => {
-    it("should return exactly 23 entries", () => {
-      // 18 visible + 5 hidden (help, --help, -h, --version, -v)
-      expect(globalCommands()).toHaveLength(23);
+    it("should return exactly 24 entries", () => {
+      // 19 visible + 5 hidden (help, --help, -h, --version, -v)
+      expect(globalCommands()).toHaveLength(24);
     });
 
     it("every entry has scope global", () => {
@@ -52,9 +52,9 @@ describe("command-registry", () => {
   });
 
   describe("sandboxCommands()", () => {
-    it("should return exactly 24 entries", () => {
-      // 18 visible + 6 hidden (shields×3 + config×3)
-      expect(sandboxCommands()).toHaveLength(24);
+    it("should return exactly 25 entries", () => {
+      // 19 visible + 6 hidden (shields×3 + config×3)
+      expect(sandboxCommands()).toHaveLength(25);
     });
 
     it("every entry has scope sandbox", () => {
@@ -65,10 +65,10 @@ describe("command-registry", () => {
   });
 
   describe("visibleCommands()", () => {
-    it("should exclude 11 hidden commands (36 visible)", () => {
+    it("should exclude 11 hidden commands (38 visible)", () => {
       // 5 hidden global (help, --help, -h, --version, -v) +
       // 6 hidden sandbox (shields×3, config×3)
-      expect(visibleCommands()).toHaveLength(36);
+      expect(visibleCommands()).toHaveLength(38);
     });
 
     it("no visible command has hidden=true", () => {
@@ -138,7 +138,7 @@ describe("command-registry", () => {
   });
 
   describe("globalCommandTokens()", () => {
-    it("returns the exact set of 20 tokens matching the old GLOBAL_COMMANDS", () => {
+    it("returns the exact set of 21 tokens matching the old GLOBAL_COMMANDS", () => {
       const tokens = globalCommandTokens();
       const expected = new Set([
         "onboard",
@@ -151,6 +151,7 @@ describe("command-registry", () => {
         "tunnel",
         "status",
         "debug",
+        "stats",
         "uninstall",
         "credentials",
         "backup-all",
@@ -167,14 +168,15 @@ describe("command-registry", () => {
   });
 
   describe("sandboxActionTokens()", () => {
-    it("returns exactly 15 unique action tokens including empty string", () => {
+    it("returns exactly 16 unique action tokens including empty string", () => {
       const tokens = sandboxActionTokens();
-      expect(tokens).toHaveLength(15);
+      expect(tokens).toHaveLength(16);
       // Must contain the same set as the old sandboxActions array
       const expected = new Set([
         "connect",
         "status",
         "logs",
+        "stats",
         "policy-add",
         "policy-remove",
         "policy-list",

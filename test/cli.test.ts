@@ -136,12 +136,63 @@ describe("CLI dispatch", () => {
     expect(r.out.includes("No sandboxes")).toBeTruthy();
   });
 
-  it("start does not prompt for NVIDIA_API_KEY before launching local services", { timeout: 35000 }, () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-cli-start-no-key-"));
-    const localBin = path.join(home, "bin");
+  it("stats prints aggregate local metrics", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-cli-stats-"));
+    const metricsDir = path.join(home, ".nemoclaw");
+    fs.mkdirSync(metricsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(metricsDir, "metrics.jsonl"),
+      [
+        JSON.stringify({
+          time: "2026-04-26T00:00:00.000Z",
+          event: "onboard_start",
+          command: "onboard",
+        }),
+        JSON.stringify({
+          time: "2026-04-26T00:01:00.000Z",
+          event: "sandbox_connect",
+          sandbox: "alpha",
+          command: "connect",
+          status: "success",
+        }),
+        "",
+      ].join("\n"),
+    );
+
+    const r = runWithEnv("stats", { HOME: home });
+
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("NemoClaw stats");
+    expect(r.out).toContain("Events: 2");
+    expect(r.out).toContain("onboard_start");
+    expect(r.out).toContain("sandbox_connect");
+    expect(r.out).toContain("alpha");
+  });
+
+  it("stats --reset clears local metrics", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-cli-stats-reset-"));
+    const metricsDir = path.join(home, ".nemoclaw");
+    const metricsFile = path.join(metricsDir, "metrics.jsonl");
+    fs.mkdirSync(metricsDir, { recursive: true });
+    fs.writeFileSync(
+      metricsFile,
+      `${JSON.stringify({
+        time: "2026-04-26T00:00:00.000Z",
+        event: "onboard_start",
+        command: "onboard",
+      })}\n`,
+    );
+
+    const r = runWithEnv("stats --reset", { HOME: home });
+
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("Metrics reset:");
+    expect(fs.readFileSync(metricsFile, "utf8")).toBe("");
+  });
+
+  it("sandbox stats filters metrics by sandbox", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-cli-sandbox-stats-"));
     const registryDir = path.join(home, ".nemoclaw");
-    const markerFile = path.join(home, "start-args");
-    fs.mkdirSync(localBin, { recursive: true });
     fs.mkdirSync(registryDir, { recursive: true });
     fs.writeFileSync(
       path.join(registryDir, "sandboxes.json"),
@@ -160,28 +211,85 @@ describe("CLI dispatch", () => {
       { mode: 0o600 },
     );
     fs.writeFileSync(
-      path.join(localBin, "bash"),
+      path.join(registryDir, "metrics.jsonl"),
       [
-        "#!/bin/sh",
-        `marker_file=${JSON.stringify(markerFile)}`,
-        'printf \'%s\\n\' "$@" > "$marker_file"',
-        "exit 0",
+        JSON.stringify({
+          time: "2026-04-26T00:01:00.000Z",
+          event: "sandbox_connect",
+          sandbox: "alpha",
+          command: "connect",
+          status: "success",
+        }),
+        JSON.stringify({
+          time: "2026-04-26T00:02:00.000Z",
+          event: "sandbox_connect",
+          sandbox: "beta",
+          command: "connect",
+          status: "success",
+        }),
+        "",
       ].join("\n"),
-      { mode: 0o755 },
     );
 
-    const r = runWithEnv("start", {
-      HOME: home,
-      PATH: `${localBin}:${process.env.PATH || ""}`,
-      NVIDIA_API_KEY: "",
-      TELEGRAM_BOT_TOKEN: "",
-    });
+    const r = runWithEnv("alpha stats", { HOME: home });
 
     expect(r.code).toBe(0);
-    expect(r.out).not.toContain("NVIDIA API Key required");
-    // Services module now runs in-process (no bash shelling)
-    expect(r.out).toContain("NemoClaw Services");
+    expect(r.out).toContain("NemoClaw stats for sandbox 'alpha'");
+    expect(r.out).toContain("Events: 1");
+    expect(r.out).toContain("sandbox_connect");
+    expect(r.out).not.toContain("beta");
   });
+
+  it(
+    "start does not prompt for NVIDIA_API_KEY before launching local services",
+    { timeout: 35000 },
+    () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-cli-start-no-key-"));
+      const localBin = path.join(home, "bin");
+      const registryDir = path.join(home, ".nemoclaw");
+      const markerFile = path.join(home, "start-args");
+      fs.mkdirSync(localBin, { recursive: true });
+      fs.mkdirSync(registryDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(registryDir, "sandboxes.json"),
+        JSON.stringify({
+          sandboxes: {
+            alpha: {
+              name: "alpha",
+              model: "test-model",
+              provider: "nvidia-prod",
+              gpuEnabled: false,
+              policies: [],
+            },
+          },
+          defaultSandbox: "alpha",
+        }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        path.join(localBin, "bash"),
+        [
+          "#!/bin/sh",
+          `marker_file=${JSON.stringify(markerFile)}`,
+          'printf \'%s\\n\' "$@" > "$marker_file"',
+          "exit 0",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+
+      const r = runWithEnv("start", {
+        HOME: home,
+        PATH: `${localBin}:${process.env.PATH || ""}`,
+        NVIDIA_API_KEY: "",
+        TELEGRAM_BOT_TOKEN: "",
+      });
+
+      expect(r.code).toBe(0);
+      expect(r.out).not.toContain("NVIDIA API Key required");
+      // Services module now runs in-process (no bash shelling)
+      expect(r.out).toContain("NemoClaw Services");
+    },
+  );
 
   it("onboard --help exits 0 and shows usage", () => {
     const r = run("onboard --help");
@@ -190,10 +298,44 @@ describe("CLI dispatch", () => {
     expect(r.out.includes("--from <Dockerfile>")).toBeTruthy();
   });
 
+  it("onboard --help does not record lifecycle metrics", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-cli-onboard-help-"));
+    const r = runWithEnv("onboard --help", { HOME: home });
+
+    expect(r.code).toBe(0);
+    expect(fs.existsSync(path.join(home, ".nemoclaw", "metrics.jsonl"))).toBe(false);
+  });
+
   it("unknown onboard option exits 1", () => {
     const r = run("onboard --non-interactiv");
     expect(r.code).toBe(1);
     expect(r.out.includes("Unknown onboard option")).toBeTruthy();
+  });
+
+  it("unknown onboard option records failed lifecycle metrics", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-cli-onboard-failed-"));
+    const metricsFile = path.join(home, ".nemoclaw", "metrics.jsonl");
+
+    const r = runWithEnv("onboard --non-interactiv", { HOME: home });
+    const events = fs
+      .readFileSync(metricsFile, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+
+    expect(r.code).toBe(1);
+    expect(events).toMatchObject([
+      {
+        event: "onboard_start",
+        command: "onboard",
+        data: { nonInteractive: false },
+      },
+      {
+        event: "onboard_complete",
+        command: "onboard",
+        status: "failed",
+      },
+    ]);
   });
 
   it("accepts onboard --resume in CLI parsing", () => {
