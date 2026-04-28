@@ -332,6 +332,7 @@ OpenClaw Controls <security/openclaw-controls>
 
 Deploy to a Remote GPU Instance <deployment/deploy-to-remote-gpu>
 Set Up Telegram <deployment/set-up-telegram-bridge>
+Set Up MCP Bridge <deployment/set-up-mcp-bridge>
 Sandbox Hardening <deployment/sandbox-hardening>
 ```
 
