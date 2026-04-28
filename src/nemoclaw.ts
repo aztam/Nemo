@@ -99,6 +99,7 @@ import {
   knownChannelNames,
   persistChannelTokens,
 } from "./lib/sandbox-channels";
+import { dispatch as mcpDispatch } from "./lib/mcp-bridge";
 
 // ── Global commands (derived from command registry) ──────────────
 
@@ -4009,10 +4010,14 @@ const [cmd, ...args] = process.argv.slice(2);
         }
         break;
       }
+      case "mcp": {
+        mcpDispatch(cmd, actionArgs);
+        break;
+      }
       default:
         console.error(`  Unknown action: ${action}`);
         console.error(
-          `  Valid actions: connect, status, logs, policy-add, policy-remove, policy-list, skill, snapshot, rebuild, shields, config, channels, gateway-token, destroy`,
+          `  Valid actions: connect, status, logs, policy-add, policy-remove, policy-list, skill, snapshot, rebuild, shields, config, channels, mcp, gateway-token, destroy`,
         );
         process.exit(1);
     }

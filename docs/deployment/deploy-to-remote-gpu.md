@@ -150,5 +150,6 @@ $ nemoclaw deploy <instance-name>
 ## Related Topics
 
 - [Set Up Telegram](set-up-telegram-bridge.md) to connect Telegram through OpenShell-managed channel messaging.
+- [Set Up MCP Bridge](set-up-mcp-bridge.md) to bridge host-side MCP servers into the sandbox without exposing API keys.
 - [Monitor Sandbox Activity](../monitoring/monitor-sandbox-activity.md) for sandbox monitoring tools.
 - [Commands](../reference/commands.md) for the full `deploy` command reference.

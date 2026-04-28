@@ -448,6 +448,54 @@ $ nemoclaw my-assistant channels start telegram
 |------|-------------|
 | `--dry-run` | Report the channel that would be re-enabled without updating the registry or rebuilding |
 
+### `nemoclaw <name> mcp add`
+
+Bridge a host-side stdio MCP server into the sandbox.
+A stdio-to-HTTP proxy starts on the host (bound to `127.0.0.1`) with the supplied environment, and the sandbox reaches it through `host.docker.internal` via a scoped OpenShell egress rule.
+The agent in the sandbox calls the bridged server via `mcporter` over HTTP — API keys never enter the sandbox.
+
+```console
+$ nemoclaw my-assistant mcp add \
+    --name github \
+    --command "npx @modelcontextprotocol/server-github" \
+    -e GITHUB_TOKEN=ghp_xxx
+```
+
+| Flag | Description |
+|------|-------------|
+| `--name <id>` | Required. Alphanumeric identifier for the MCP server |
+| `--command <cmd>` | Required. Command to spawn the MCP server (e.g., `"npx @modelcontextprotocol/server-github"`) |
+| `-e KEY=VALUE`, `--env KEY=VALUE` | Repeatable. Environment variable passed to the MCP server. Stored inline in the per-sandbox registry (mode 600) |
+| `--arg <value>` | Repeatable. Extra positional arg appended to the command |
+| `--port <port>` | Optional host port for the proxy (default: auto-assigned in `3100-3199`) |
+
+The flag shape matches `claude mcp add` so configurations copy across.
+
+### `nemoclaw <name> mcp list`
+
+List MCP bridges configured for a sandbox along with their running status (green dot = proxy alive, red dot = proxy stopped).
+
+```console
+$ nemoclaw my-assistant mcp list
+```
+
+### `nemoclaw <name> mcp remove <id>`
+
+Stop the host proxy for the named bridge and remove it from the sandbox `mcporter` configuration.
+
+```console
+$ nemoclaw my-assistant mcp remove github
+```
+
+### `nemoclaw <name> mcp restart [<id>]`
+
+Restart proxy processes from the saved configuration. Proxy processes do not survive a host reboot, but the sandbox-side `mcporter` configuration persists, so this is the only step needed to recover.
+
+```console
+$ nemoclaw my-assistant mcp restart           # restart all bridges
+$ nemoclaw my-assistant mcp restart github    # restart one bridge
+```
+
 ### `nemoclaw <name> skill install <path>`
 
 Deploy a skill directory to a running sandbox.

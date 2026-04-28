@@ -14,6 +14,14 @@ export interface CustomPolicyEntry {
   appliedAt?: string;
 }
 
+export interface McpBridgeEntry {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  port: number;
+  addedAt?: string;
+}
+
 export interface SandboxEntry {
   name: string;
   createdAt?: string;
@@ -31,6 +39,7 @@ export interface SandboxEntry {
   providerCredentialHashes?: Record<string, string>;
   messagingChannels?: string[];
   disabledChannels?: string[];
+  mcp?: Record<string, McpBridgeEntry>;
 }
 
 export interface SandboxRegistry {

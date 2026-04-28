@@ -15,6 +15,7 @@ export type CommandGroup =
   | "Skills"
   | "Policy Presets"
   | "Messaging Channels"
+  | "MCP Bridges"
   | "Compatibility Commands"
   | "Services"
   | "Troubleshooting"
@@ -47,6 +48,7 @@ export const GROUP_ORDER: readonly CommandGroup[] = [
   "Skills",
   "Policy Presets",
   "Messaging Channels",
+  "MCP Bridges",
   "Compatibility Commands",
   "Services",
   "Troubleshooting",
@@ -204,6 +206,34 @@ export const COMMANDS: readonly CommandDef[] = [
     usage: "nemoclaw <name> channels start",
     description: "Re-enable a previously stopped channel",
     group: "Messaging Channels",
+    scope: "sandbox",
+  },
+
+  // ── MCP Bridges ──
+  {
+    usage: "nemoclaw <name> mcp add",
+    description: "Bridge a host MCP server into the sandbox",
+    flags: "--name <id> --command <cmd> [-e KEY=VALUE ...] [--port PORT]",
+    group: "MCP Bridges",
+    scope: "sandbox",
+  },
+  {
+    usage: "nemoclaw <name> mcp list",
+    description: "List MCP bridges with running status",
+    group: "MCP Bridges",
+    scope: "sandbox",
+  },
+  {
+    usage: "nemoclaw <name> mcp remove",
+    description: "Stop and remove a bridge",
+    group: "MCP Bridges",
+    scope: "sandbox",
+  },
+  {
+    usage: "nemoclaw <name> mcp restart",
+    description: "Restart all or one bridge after reboot",
+    flags: "[<id>]",
+    group: "MCP Bridges",
     scope: "sandbox",
   },
 
