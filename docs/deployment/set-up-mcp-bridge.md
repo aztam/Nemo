@@ -198,10 +198,11 @@ If the tool list is returned, the bridge is working.
 
 | Layer | Protection |
 |-------|-----------|
-| API keys | Stay in host environment variables. Never written to sandbox filesystem. |
+| API keys | Stored in `~/.nemoclaw/sandboxes.json` (mode 600). Passed to the MCP server process on the host. Never written to the sandbox filesystem. |
 | Proxy binding | Listens on `127.0.0.1` only. Not reachable from the local network. |
 | Egress policy | Each MCP server gets a scoped rule for `host.docker.internal:<port>`. No blanket egress. |
 | Egress approval | Rules require explicit approval via `openshell rule approve` or the TUI. |
+| Proxy auth | Each bridge is provisioned with a random 256-bit bearer token. The proxy rejects any request without the matching `Authorization: Bearer …` header. The token lives only in the host registry and the sandbox-side mcporter config — it is never logged or printed. |
 | Sandbox isolation | Filesystem, network, and process policies still enforced by OpenShell. |
 
 ## Next Steps

@@ -22,7 +22,7 @@ const { spawn } = require("child_process");
 // ── Parse args ──────────────────────────────────────────────────
 
 function parseArgs(argv) {
-  const args = { exe: null, cmdArgs: [], env: [], port: 3101 };
+  const args = { exe: null, cmdArgs: [], env: [], port: 3101, tokenEnv: null };
   for (let i = 0; i < argv.length; i++) {
     switch (argv[i]) {
       case "--exe":
@@ -36,6 +36,11 @@ function parseArgs(argv) {
         break;
       case "--port":
         args.port = parseInt(argv[++i], 10);
+        break;
+      case "--token-env":
+        // Name of the env var holding the bearer token. Passed by name so the
+        // value never appears in `ps` output.
+        args.tokenEnv = argv[++i];
         break;
     }
   }
@@ -59,6 +64,18 @@ for (const name of config.env) {
   }
 }
 
+// Resolve the bearer token (if requested) and forget the env var name so the
+// token never reaches the upstream MCP child process.
+let bearerToken = null;
+if (config.tokenEnv) {
+  bearerToken = process.env[config.tokenEnv];
+  if (!bearerToken) {
+    console.error(`Bearer token env var ${config.tokenEnv} is not set.`);
+    process.exit(1);
+  }
+  delete process.env[config.tokenEnv];
+}
+
 // ── MCP stdio child process ─────────────────────────────────────
 
 let child = null;
@@ -68,11 +85,9 @@ let pendingRequests = [];
 function startChild() {
   const { exe, cmdArgs } = config;
 
-  // Validate executable — reject path traversal and suspicious characters
-  if (/\.\./.test(exe) || /[;&|`$]/.test(exe)) {
-    console.error(`[mcp-proxy] rejected unsafe executable: ${exe}`);
-    process.exit(1);
-  }
+  // The exe is passed via argv to spawn() with shell:false (default), so shell
+  // metacharacters in the binary name are not a security concern — they'd
+  // simply ENOENT. We do not blacklist them.
 
   // Build a minimal env with only the named variables plus essentials
   const childEnv = {
@@ -184,6 +199,19 @@ function callChild(method, params) {
 
 // ── HTTP server ─────────────────────────────────────────────────
 
+function authorize(req) {
+  if (!bearerToken) return true;
+  const header = req.headers["authorization"];
+  if (typeof header !== "string") return false;
+  const expected = `Bearer ${bearerToken}`;
+  if (header.length !== expected.length) return false;
+  // Constant-time comparison to avoid leaking token length / position.
+  return require("crypto").timingSafeEqual(
+    Buffer.from(header),
+    Buffer.from(expected),
+  );
+}
+
 const server = http.createServer(async (req, res) => {
   // No CORS headers — the sandbox accesses this via port forward, not a browser.
   // Omitting CORS prevents drive-by browser requests to localhost.
@@ -191,6 +219,17 @@ const server = http.createServer(async (req, res) => {
   if (req.method !== "POST") {
     res.writeHead(405, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Method not allowed" }));
+    return;
+  }
+
+  if (!authorize(req)) {
+    res.writeHead(401, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Unauthorized" },
+      }),
+    );
     return;
   }
 
@@ -248,6 +287,7 @@ server.listen(config.port, "127.0.0.1", () => {
     `[mcp-proxy] exe: ${config.exe} args: ${config.cmdArgs.join(" ")}`,
   );
   console.log(`[mcp-proxy] env: ${config.env.join(", ") || "(none)"}`);
+  console.log(`[mcp-proxy] auth: ${bearerToken ? "bearer-token" : "none"}`);
   startChild();
 });
 

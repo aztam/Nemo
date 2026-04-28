@@ -10,6 +10,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +27,7 @@ export const MCP_HOST = "host.docker.internal";
 const PROXY_SCRIPT = path.join(SCRIPTS, "mcp-proxy.js");
 const VALID_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const VALID_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SAFE_SANDBOX_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
 export interface AddOptions {
   name: string;
@@ -58,6 +60,20 @@ function validateEnvName(name: string): void {
     console.error("  Names must match [A-Za-z_][A-Za-z0-9_]* (e.g., GITHUB_TOKEN).");
     process.exit(1);
   }
+}
+
+/**
+ * Reject sandbox names that could escape PID directory paths or break ssh aliases.
+ * Defense-in-depth: even though `add()` looks the entry up in the registry first,
+ * `restart`/`list`/`remove` operate on whatever is already on disk, so any value
+ * that survives a write here flows through `pidDir()` and `ssh openshell-${name}`.
+ * Mirrors the rule used by `src/lib/services.ts`.
+ */
+function validateSandboxName(name: string): string {
+  if (!name || !SAFE_SANDBOX_RE.test(name) || name.includes("..") || name.length > 64) {
+    throw new Error(`Invalid sandbox name: ${JSON.stringify(name)}`);
+  }
+  return name;
 }
 
 // ── PID file helpers ────────────────────────────────────────────
@@ -93,39 +109,6 @@ export function isRunning(pidPath: string): number | false {
     return pid;
   } catch {
     return false;
-  }
-}
-
-// ── Port management ─────────────────────────────────────────────
-
-function getAllUsedPorts(): Set<number> {
-  const data = registry.load();
-  const used = new Set<number>();
-  for (const sb of Object.values(data.sandboxes)) {
-    if (!sb.mcp) continue;
-    for (const entry of Object.values(sb.mcp)) {
-      if (entry.port) used.add(entry.port);
-    }
-  }
-  return used;
-}
-
-export function nextAvailablePort(): number | null {
-  const used = getAllUsedPorts();
-  for (let p = MCP_PORT_START; p <= MCP_PORT_END; p++) {
-    if (!used.has(p)) return p;
-  }
-  return null;
-}
-
-function validatePort(port: number): void {
-  if (port < MCP_PORT_START || port > MCP_PORT_END) {
-    console.error(`  Port ${port} is outside the MCP range ${MCP_PORT_START}-${MCP_PORT_END}.`);
-    process.exit(1);
-  }
-  if (getAllUsedPorts().has(port)) {
-    console.error(`  Port ${port} is already in use by another MCP bridge.`);
-    process.exit(1);
   }
 }
 
@@ -267,6 +250,39 @@ export function approveEgressRule(sandboxName: string, port: number): void {
   console.log(`  Then: openshell rule approve --chunk-id <id> "${sandboxName}"`);
 }
 
+/**
+ * Best-effort revoke of all egress rules whose endpoint matches the given
+ * port. Used during `mcp remove` so a future bridge on the same port can't
+ * inherit the prior approval. Quiet on failure — manual cleanup via
+ * `openshell rule reject` is always available.
+ */
+function rejectEgressRule(sandboxName: string, port: number): void {
+  const openshell = resolveOpenshell();
+  if (!openshell) return;
+
+  const exactEndpoint = `${MCP_HOST}:${port}`;
+  const rules = captureOpenshellRules(openshell, sandboxName);
+  if (!rules) return;
+
+  const ids: string[] = [];
+  for (const chunk of rules.split(/\n\s*Chunk:\s*/)) {
+    const ep = chunk.match(/Endpoints:\s*(.+)/);
+    if (!ep || ep[1].trim() !== exactEndpoint) continue;
+    const idMatch = chunk.match(
+      /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/,
+    );
+    if (idMatch) ids.push(idMatch[1]);
+  }
+
+  for (const id of ids) {
+    spawnSync(
+      openshell,
+      ["rule", "reject", "--chunk-id", id, "--reason", "mcp bridge removed", sandboxName],
+      { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  }
+}
+
 // ── mcporter bootstrap ──────────────────────────────────────────
 
 /**
@@ -311,6 +327,7 @@ function spawnProxy(
   cmdArgs: string[],
   envValues: Record<string, string>,
   port: number,
+  token: string | undefined,
 ): SpawnedProxy {
   const dir = pidDir(sandboxName);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -322,6 +339,10 @@ function spawnProxy(
   for (const v of Object.keys(envValues)) {
     proxyArgs.push("--env", v);
   }
+  if (token) {
+    // Token name only; the value flows through env to keep it out of `ps` output.
+    proxyArgs.push("--token-env", "MCP_PROXY_TOKEN");
+  }
 
   // Minimal env for the proxy — values come from stored config, not the host.
   const proxyEnv: NodeJS.ProcessEnv = {
@@ -330,6 +351,9 @@ function spawnProxy(
   };
   for (const [k, v] of Object.entries(envValues)) {
     proxyEnv[k] = v;
+  }
+  if (token) {
+    proxyEnv.MCP_PROXY_TOKEN = token;
   }
 
   const logPath = path.join(dir, `mcp-${serverName}.log`);
@@ -369,6 +393,7 @@ function stopProxy(sandboxName: string, serverName: string): void {
 // ── Add ─────────────────────────────────────────────────────────
 
 export function add(sandboxName: string, opts: AddOptions): void {
+  validateSandboxName(sandboxName);
   const { name, command, args: cmdArgs = [], env = {}, port: requestedPort } = opts;
 
   if (!name) {
@@ -382,36 +407,98 @@ export function add(sandboxName: string, opts: AddOptions): void {
     process.exit(1);
   }
 
-  const sandbox = registry.getSandbox(sandboxName);
-  if (!sandbox) {
-    console.error(`  Sandbox '${sandboxName}' not found.`);
-    process.exit(1);
-  }
-
-  if (sandbox.mcp && sandbox.mcp[name]) {
-    console.error(`  MCP server '${name}' already exists on sandbox '${sandboxName}'.`);
-    console.error(`  Use 'nemoclaw ${sandboxName} mcp remove ${name}' first.`);
-    process.exit(1);
-  }
-
-  const envNames = Object.keys(env);
-  for (const v of envNames) {
+  for (const v of Object.keys(env)) {
     validateEnvName(v);
   }
 
-  if (requestedPort !== undefined) validatePort(requestedPort);
-  const port = requestedPort ?? nextAvailablePort();
-  if (!port) {
-    console.error(`  No available ports in range ${MCP_PORT_START}-${MCP_PORT_END}.`);
+  if (requestedPort !== undefined && (requestedPort < MCP_PORT_START || requestedPort > MCP_PORT_END)) {
+    console.error(`  Port ${requestedPort} is outside the MCP range ${MCP_PORT_START}-${MCP_PORT_END}.`);
     process.exit(1);
   }
+
+  const token = crypto.randomBytes(32).toString("hex");
+
+  // Reserve the port + write a placeholder entry under the registry lock so a
+  // concurrent `mcp add` can't pick the same port. If anything below fails we
+  // roll back the entry under the lock too.
+  let port: number;
+  try {
+    port = registry.withLock(() => {
+      const data = registry.load();
+      const sandbox = data.sandboxes[sandboxName];
+      if (!sandbox) throw new Error(`Sandbox '${sandboxName}' not found.`);
+      if (sandbox.mcp?.[name]) {
+        throw new Error(
+          `MCP server '${name}' already exists on sandbox '${sandboxName}'. ` +
+            `Run 'nemoclaw ${sandboxName} mcp remove ${name}' first.`,
+        );
+      }
+
+      // Compute used ports inside the lock.
+      const used = new Set<number>();
+      for (const sb of Object.values(data.sandboxes)) {
+        if (!sb.mcp) continue;
+        for (const entry of Object.values(sb.mcp)) {
+          if (entry.port) used.add(entry.port);
+        }
+      }
+
+      let chosen: number | null = null;
+      if (requestedPort !== undefined) {
+        if (used.has(requestedPort)) {
+          throw new Error(`Port ${requestedPort} is already in use by another MCP bridge.`);
+        }
+        chosen = requestedPort;
+      } else {
+        for (let p = MCP_PORT_START; p <= MCP_PORT_END; p++) {
+          if (!used.has(p)) {
+            chosen = p;
+            break;
+          }
+        }
+      }
+      if (chosen === null) {
+        throw new Error(`No available ports in range ${MCP_PORT_START}-${MCP_PORT_END}.`);
+      }
+
+      const mcp: Record<string, McpBridgeEntry> = { ...(sandbox.mcp ?? {}) };
+      mcp[name] = {
+        command,
+        args: cmdArgs,
+        env,
+        port: chosen,
+        token,
+        addedAt: new Date().toISOString(),
+      };
+      sandbox.mcp = mcp;
+      registry.save(data);
+      return chosen;
+    });
+  } catch (err) {
+    console.error(`  ${(err as Error).message}`);
+    process.exit(1);
+  }
+
+  const rollback = () => {
+    registry.withLock(() => {
+      const data = registry.load();
+      const sandbox = data.sandboxes[sandboxName];
+      if (sandbox?.mcp?.[name]) {
+        const mcp = { ...sandbox.mcp };
+        delete mcp[name];
+        sandbox.mcp = Object.keys(mcp).length > 0 ? mcp : undefined;
+        registry.save(data);
+      }
+    });
+  };
 
   console.log(`  Starting MCP proxy for '${name}' on port ${port}...`);
   let proxy: SpawnedProxy;
   try {
-    proxy = spawnProxy(sandboxName, name, command, cmdArgs, env, port);
+    proxy = spawnProxy(sandboxName, name, command, cmdArgs, env, port, token);
   } catch (err) {
     console.error(`  Failed to start proxy: ${(err as Error).message}`);
+    rollback();
     process.exit(1);
   }
   console.log(`  Proxy started (PID ${proxy.pid}).`);
@@ -423,13 +510,15 @@ export function add(sandboxName: string, opts: AddOptions): void {
   if (!ensureMcporter(sandboxName)) {
     console.error("  Could not bootstrap mcporter. Rolling back...");
     stopProxy(sandboxName, name);
+    rollback();
     return;
   }
 
-  // Server name is validated; port is an integer in MCP_PORT_START..MCP_PORT_END.
+  // Both name (validateMcpName) and token (hex from crypto.randomBytes) are
+  // safe to embed in single-quoted shell strings — no `'`, no shell meta-chars.
   const configResult = sshExec(
     sandboxName,
-    `mcporter config add '${name}' --url 'http://${MCP_HOST}:${port}' --scope home 2>&1`,
+    `mcporter config add '${name}' --url 'http://${MCP_HOST}:${port}' --header 'Authorization=Bearer ${token}' --scope home 2>&1`,
   );
   const configOut = configResult ? `${configResult.stdout}\n${configResult.stderr}`.trim() : "";
   const configFailed =
@@ -441,18 +530,9 @@ export function add(sandboxName: string, opts: AddOptions): void {
     console.error("  mcporter config add failed. Rolling back...");
     if (configOut) console.error(`  ${configOut}`);
     stopProxy(sandboxName, name);
+    rollback();
     return;
   }
-
-  const mcp: Record<string, McpBridgeEntry> = { ...(sandbox.mcp ?? {}) };
-  mcp[name] = {
-    command,
-    args: cmdArgs,
-    env,
-    port,
-    addedAt: new Date().toISOString(),
-  };
-  registry.updateSandbox(sandboxName, { mcp });
 
   console.log(`  MCP server '${name}' added to sandbox '${sandboxName}'.`);
 }
@@ -460,6 +540,7 @@ export function add(sandboxName: string, opts: AddOptions): void {
 // ── Remove ──────────────────────────────────────────────────────
 
 export function remove(sandboxName: string, serverName: string): void {
+  validateSandboxName(sandboxName);
   if (!serverName) {
     console.error("  Server name is required.");
     process.exit(1);
@@ -472,6 +553,7 @@ export function remove(sandboxName: string, serverName: string): void {
     process.exit(1);
   }
 
+  const port = sandbox.mcp[serverName].port;
   const file = pidFile(sandboxName, serverName);
   const runningPid = isRunning(file);
   stopProxy(sandboxName, serverName);
@@ -481,6 +563,10 @@ export function remove(sandboxName: string, serverName: string): void {
 
   // Best-effort cleanup of the sandbox-side mcporter entry.
   sshExec(sandboxName, `mcporter config remove '${serverName}' 2>&1 || true`);
+
+  // Best-effort revoke of the egress rule so a future bridge on the same port
+  // doesn't inherit the prior approval.
+  rejectEgressRule(sandboxName, port);
 
   const mcp = { ...sandbox.mcp };
   delete mcp[serverName];
@@ -494,6 +580,7 @@ export function remove(sandboxName: string, serverName: string): void {
 // ── List ────────────────────────────────────────────────────────
 
 export function list(sandboxName: string): void {
+  validateSandboxName(sandboxName);
   const sandbox = registry.getSandbox(sandboxName);
   if (!sandbox || !sandbox.mcp || Object.keys(sandbox.mcp).length === 0) {
     console.log("");
@@ -523,6 +610,7 @@ export function list(sandboxName: string): void {
 // ── Restart ─────────────────────────────────────────────────────
 
 export function restart(sandboxName: string, serverName?: string): void {
+  validateSandboxName(sandboxName);
   if (serverName) validateMcpName(serverName, "server name");
   const sandbox = registry.getSandbox(sandboxName);
   if (!sandbox || !sandbox.mcp) {
@@ -540,6 +628,30 @@ export function restart(sandboxName: string, serverName?: string): void {
       continue;
     }
 
+    // Re-validate registry contents — defense in depth against a tampered
+    // sandboxes.json. validateMcpName/validateEnvName both `process.exit(1)`
+    // on failure, so a bad entry stops the whole restart batch.
+    validateMcpName(name, "server name");
+    for (const v of Object.keys(entry.env ?? {})) {
+      validateEnvName(v);
+    }
+    if (
+      typeof entry.command !== "string" ||
+      entry.command.includes("\0") ||
+      entry.command.includes("\n")
+    ) {
+      console.error(`    Invalid command for '${name}'; skipping.`);
+      continue;
+    }
+    if (
+      !Number.isFinite(entry.port) ||
+      entry.port < MCP_PORT_START ||
+      entry.port > MCP_PORT_END
+    ) {
+      console.error(`    Invalid port ${entry.port} for '${name}'; skipping.`);
+      continue;
+    }
+
     console.log(`  Restarting '${name}'...`);
     stopProxy(sandboxName, name);
 
@@ -552,6 +664,7 @@ export function restart(sandboxName: string, serverName?: string): void {
         entry.args ?? [],
         entry.env ?? {},
         entry.port,
+        entry.token,
       );
     } catch (err) {
       console.error(`    Failed to start proxy: ${(err as Error).message}`);
@@ -610,6 +723,9 @@ export function parseAddArgs(argv: string[]): ParsedAddArgs {
       const value = pair.slice(eq + 1);
       out.env[key] = value;
     } else if (flag === "--arg") {
+      // Note: --arg values land in proxy logs (mcp-<name>.log). Never put
+      // secrets here — use -e KEY=VALUE for tokens, which only ever exposes
+      // the env-var name, not the value.
       out.args.push(argv[++i] ?? "");
     } else if (flag && !flag.startsWith("--") && !out.command) {
       // Allow `mcp add <name> -- <command> [args...]` legacy form when

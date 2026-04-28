@@ -19,6 +19,8 @@ export interface McpBridgeEntry {
   args: string[];
   env: Record<string, string>;
   port: number;
+  /** Bearer token enforced by the proxy. Anything in the sandbox without the token gets 401. */
+  token?: string;
   addedAt?: string;
 }
 
