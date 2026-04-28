@@ -125,7 +125,11 @@ interface SshExecResult {
  * Returns null when openshell or the ssh-config call fails — callers
  * should treat that as "sandbox unreachable, give up".
  */
-function sshExec(sandboxName: string, command: string): SshExecResult | null {
+function sshExec(
+  sandboxName: string,
+  command: string,
+  timeoutMs: number = 30000,
+): SshExecResult | null {
   const openshell = resolveOpenshell();
   if (!openshell) return null;
 
@@ -156,7 +160,7 @@ function sshExec(sandboxName: string, command: string): SshExecResult | null {
         `openshell-${sandboxName}`,
         command,
       ],
-      { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000 },
+      { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs },
     );
     return {
       status: result.status ?? 1,
@@ -175,13 +179,17 @@ function sshExec(sandboxName: string, command: string): SshExecResult | null {
 
 // ── Egress rule approval ────────────────────────────────────────
 
+// `openshell rule get` always emits ANSI styling regardless of TTY/NO_COLOR,
+// so strip them before regex matching.
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+
 function captureOpenshellRules(openshell: string, sandboxName: string): string {
   const result = spawnSync(openshell, ["rule", "get", sandboxName], {
     encoding: "utf-8",
     stdio: ["ignore", "pipe", "pipe"],
   });
   if (result.status !== 0) return "";
-  return result.stdout || "";
+  return (result.stdout || "").replace(ANSI_RE, "");
 }
 
 function findPendingChunkIds(rulesOutput: string, exactEndpoint: string): string[] {
@@ -294,8 +302,12 @@ export function ensureMcporter(sandboxName: string): boolean {
   const check = sshExec(sandboxName, "command -v mcporter");
   if (check && check.status === 0 && check.stdout) return true;
 
-  console.log("  Installing mcporter in sandbox...");
-  sshExec(sandboxName, "npm install --prefix /sandbox/.local mcporter 2>&1");
+  console.log("  Installing mcporter in sandbox (this can take a couple of minutes)...");
+  sshExec(
+    sandboxName,
+    "npm install --prefix /sandbox/.local mcporter 2>&1",
+    600000,
+  );
 
   const profileLine = 'export PATH="/sandbox/.local/node_modules/.bin:$PATH"';
   // Single-quoted profileLine has no special chars; embed as-is.
