@@ -1381,6 +1381,10 @@ EXCLUDED_PATTERNS = {
     # Maintainer-only content consumed directly by skills/dashboards;
     # not user-facing documentation.
     "triage-instructions.md",
+    # Post-onboarding extension docs — the auto-generated bundle they
+    # would land in (deploy-remote) is about getting NemoClaw running
+    # on a remote VM, not about per-feature integrations added later.
+    "set-up-mcp-bridge.md",
 }
 
 
