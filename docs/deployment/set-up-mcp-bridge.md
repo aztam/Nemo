@@ -70,8 +70,9 @@ This command:
 1. Starts the stdio-to-HTTP proxy on the host, bound to `127.0.0.1`.
 2. Triggers a connection from the sandbox to generate a pending egress rule for `host.docker.internal:<port>`.
 3. Approves the egress rule via `openshell rule approve`.
-4. Installs mcporter in the sandbox if not already present.
-5. Registers the server in the sandbox mcporter configuration pointing to `http://host.docker.internal:<port>`.
+4. Registers the server in the sandbox mcporter configuration pointing to `http://host.docker.internal:<port>`.
+
+mcporter is pre-baked into the sandbox image, so `mcp add` does not need network access to install it.
 
 ## List Bridges
 

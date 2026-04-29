@@ -81,6 +81,15 @@ RUN set -eu; \
         npm install -g --no-audit --no-fund --no-progress "openclaw@${MIN_VER}"; \
     fi
 
+# Pre-bake mcporter so `nemoclaw mcp add` doesn't have to npm-install at runtime.
+# mcporter pulls rolldown, whose scoped optional bindings are fetched from URLs
+# containing `%2f` — the OpenShell egress proxy silently resets those connections,
+# making runtime install hang indefinitely. Baking the binary into the image
+# sidesteps the proxy quirk entirely and makes `mcp add` near-instant.
+# hadolint ignore=DL3059
+ARG MCPORTER_VERSION=0.9.0
+RUN npm install -g --no-audit --no-fund --no-progress "mcporter@${MCPORTER_VERSION}"
+
 # Patch OpenClaw media fetch for proxy-only sandbox (NVIDIA/NemoClaw#1755).
 #
 # NemoClaw forces all sandbox egress through the OpenShell L7 proxy

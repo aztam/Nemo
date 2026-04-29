@@ -294,35 +294,17 @@ function rejectEgressRule(sandboxName: string, port: number): void {
 // ── mcporter bootstrap ──────────────────────────────────────────
 
 /**
- * Ensure the sandbox has `mcporter` on PATH. Installs into /sandbox/.local
- * via npm if missing and appends a PATH export to .bash_profile so future
- * shells can resolve it.
+ * Verify that `mcporter` is available on PATH inside the sandbox.
+ * mcporter is pre-baked into the sandbox image (see Dockerfile); a missing
+ * binary means the image is older than this NemoClaw release.
  */
 export function ensureMcporter(sandboxName: string): boolean {
   const check = sshExec(sandboxName, "command -v mcporter");
   if (check && check.status === 0 && check.stdout) return true;
 
-  console.log("  Installing mcporter in sandbox (this can take a couple of minutes)...");
-  sshExec(
-    sandboxName,
-    "npm install --prefix /sandbox/.local mcporter 2>&1",
-    600000,
-  );
-
-  const profileLine = 'export PATH="/sandbox/.local/node_modules/.bin:$PATH"';
-  // Single-quoted profileLine has no special chars; embed as-is.
-  sshExec(
-    sandboxName,
-    `grep -qF '${profileLine}' /sandbox/.bash_profile 2>/dev/null || echo '${profileLine}' >> /sandbox/.bash_profile`,
-  );
-
-  const verify = sshExec(sandboxName, "mcporter --version");
-  if (verify && verify.status === 0 && verify.stdout) {
-    console.log(`  mcporter ${verify.stdout} installed.`);
-    return true;
-  }
-
-  console.error("  Failed to install mcporter in sandbox.");
+  console.error("  mcporter not found in sandbox.");
+  console.error("  This sandbox image predates the MCP bridge feature.");
+  console.error(`  Rebuild it (workspace files are preserved): nemoclaw "${sandboxName}" rebuild`);
   return false;
 }
 
