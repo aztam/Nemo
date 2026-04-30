@@ -2636,14 +2636,20 @@ async function sandboxChannelsStart(sandboxName: string, args: string[] = []): P
 function printSkillInstallUsage(): void {
   console.log("");
   console.log("  Usage: nemoclaw <sandbox> skill install <path>");
+  console.log("         nemoclaw <sandbox> skill remove <name>");
   console.log("");
-  console.log("  Deploy a skill directory to a running sandbox.");
+  console.log("  Deploy or remove a skill in a running sandbox.");
+  console.log("");
+  console.log("  install <path>  Deploy a skill directory to the sandbox.");
   console.log(
-    "  <path> must be a skill directory containing a SKILL.md (with 'name:' frontmatter),",
+    "    <path> must be a skill directory containing a SKILL.md (with 'name:' frontmatter),",
   );
   console.log(
-    "  or a direct path to a SKILL.md file. All non-dot files in the directory are uploaded.",
+    "    or a direct path to a SKILL.md file. All non-dot files in the directory are uploaded.",
   );
+  console.log("");
+  console.log("  remove <name>   Remove an installed skill from the sandbox by name.");
+  console.log("    <name> is the skill name from SKILL.md frontmatter (e.g. my-skill).");
   console.log("");
 }
 
@@ -2684,22 +2690,91 @@ function printPluginInstallHint(): void {
 }
 
 /**
- * Install or update a local skill directory into a live sandbox and perform
- * any agent-specific post-install refresh needed for the new content to load.
+ * Remove an installed skill from a live sandbox by name.
  */
-async function sandboxSkillInstall(sandboxName: string, args: string[] = []): Promise<void> {
-  const sub = args[0];
-  if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
-    printSkillInstallUsage();
-    return;
+async function sandboxSkillRemove(sandboxName: string, args: string[] = []): Promise<void> {
+  const skillName = args[1];
+  const extraArgs = args.slice(2);
+  if (extraArgs.length > 0) {
+    console.error(`  Unknown argument(s) for skill remove: ${extraArgs.join(", ")}`);
+    console.error("  Usage: nemoclaw <sandbox> skill remove <name>");
+    process.exit(1);
   }
-
-  if (sub !== "install") {
-    console.error(`  Unknown skill subcommand: ${sub}`);
-    console.error("  Valid subcommands: install");
+  if (!skillName) {
+    console.error("  Usage: nemoclaw <sandbox> skill remove <name>");
+    console.error("  <name> is the skill name from the SKILL.md frontmatter.");
+    process.exit(1);
+  }
+  if (!skillInstall.validateSkillName(skillName)) {
+    console.error(`  Invalid skill name: '${skillName}'`);
+    console.error("  Skill names must match [A-Za-z0-9._-] and must not be '.' or '..'.");
     process.exit(1);
   }
 
+  await ensureLiveSandboxOrExit(sandboxName);
+
+  const agent = agentRuntime.getSessionAgent(sandboxName);
+  const paths = skillInstall.resolveSkillPaths(agent, skillName);
+
+  const sshConfigResult = captureOpenshell(["sandbox", "ssh-config", sandboxName], {
+    ignoreError: true,
+  });
+  if (sshConfigResult.status !== 0) {
+    console.error("  Failed to obtain SSH configuration for the sandbox.");
+    process.exit(1);
+  }
+  const tmpSshConfig = path.join(
+    os.tmpdir(),
+    `nemoclaw-ssh-skill-${process.pid}-${Date.now()}.conf`,
+  );
+  fs.writeFileSync(tmpSshConfig, sshConfigResult.output, { mode: 0o600 });
+
+  try {
+    const ctx = { configFile: tmpSshConfig, sandboxName };
+
+    const existsCheck = skillInstall.checkExisting(ctx, paths);
+    if (existsCheck === null) {
+      console.error(`  Could not check if skill '${skillName}' exists — sandbox may be unreachable.`);
+      process.exit(1);
+    }
+    if (!existsCheck) {
+      console.error(`  Skill '${skillName}' is not installed in sandbox '${sandboxName}'.`);
+      process.exit(1);
+    }
+
+    const result = skillInstall.removeSkill(ctx, paths);
+    for (const msg of result.messages) {
+      if (msg.startsWith("Warning:")) {
+        console.error(`  ${YW}${msg}${R}`);
+      } else {
+        console.log(`  ${D}${msg}${R}`);
+      }
+    }
+
+    const gone = skillInstall.verifyRemove(ctx, paths);
+    if (gone) {
+      console.log(`  ${G}✓${R} Skill '${skillName}' removed`);
+    } else {
+      console.error(`  Skill removal could not be verified.`);
+      console.error(
+        `  The sandbox may be unreachable, or the skill directory may still exist.`,
+      );
+      process.exit(1);
+    }
+  } finally {
+    try {
+      fs.unlinkSync(tmpSshConfig);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * Install or update a local skill directory into a live sandbox and perform
+ * any agent-specific post-install refresh needed for the new content to load.
+ */
+async function sandboxSkillDeploy(sandboxName: string, args: string[] = []): Promise<void> {
   const skillPath = args[1];
   const extraArgs = args.slice(2);
   if (skillPath === "--help" || skillPath === "-h" || skillPath === "help") {
@@ -2798,7 +2873,11 @@ async function sandboxSkillInstall(sandboxName: string, args: string[] = []): Pr
     const ctx = { configFile: tmpSshConfig, sandboxName };
 
     // 5. Check if skill already exists (update vs fresh install)
-    const isUpdate = skillInstall.checkExisting(ctx, paths);
+    const existingCheck = skillInstall.checkExisting(ctx, paths);
+    if (existingCheck === null) {
+      console.error(`  ${YW}Warning: could not check sandbox for existing skill — treating as fresh install.${R}`);
+    }
+    const isUpdate = existingCheck === true;
 
     // 6. Upload skill directory
     const { uploaded, failed } = skillInstall.uploadDirectory(ctx, skillDir, paths.uploadDir);
@@ -2836,6 +2915,37 @@ async function sandboxSkillInstall(sandboxName: string, args: string[] = []): Pr
       /* ignore */
     }
   }
+}
+
+async function sandboxSkillInstall(sandboxName: string, args: string[] = []): Promise<void> {
+  const sub = args[0];
+  if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
+    console.log("");
+    console.log("  Usage: nemoclaw <sandbox> skill install <path>");
+    console.log("         nemoclaw <sandbox> skill remove <name>");
+    console.log("");
+    console.log("  Deploy or remove a skill in a running sandbox.");
+    console.log("");
+    console.log("  install <path>  Deploy a skill directory to the sandbox.");
+    console.log(
+      "    <path> must be a skill directory containing a SKILL.md (with 'name:' frontmatter),",
+    );
+    console.log(
+      "    or a direct path to a SKILL.md file. All non-dot files in the directory are uploaded.",
+    );
+    console.log("");
+    console.log("  remove <name>   Remove an installed skill from the sandbox by name.");
+    console.log("    <name> is the skill name from SKILL.md frontmatter (e.g. my-skill).");
+    console.log("");
+    return;
+  }
+
+  if (sub === "install") return sandboxSkillDeploy(sandboxName, args);
+  if (sub === "remove") return sandboxSkillRemove(sandboxName, args);
+
+  console.error(`  Unknown skill subcommand: ${sub}`);
+  console.error("  Valid subcommands: install, remove");
+  process.exit(1);
 }
 
 async function sandboxPolicyRemove(sandboxName: string, args: string[] = []): Promise<void> {
