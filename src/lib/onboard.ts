@@ -5725,6 +5725,17 @@ function getSuggestedPolicyPresets({
   maybeSuggestMessagingPreset("slack", "SLACK_BOT_TOKEN");
   maybeSuggestMessagingPreset("discord", "DISCORD_BOT_TOKEN");
 
+  if (
+    getCredential("HEYGEN_API_KEY") ||
+    getCredential("HEYGEN_ACCESS_TOKEN") ||
+    getCredential("HEYGEN_REFRESH_TOKEN")
+  ) {
+    suggestions.push("heygen");
+    if (process.stdout.isTTY && !isNonInteractive() && process.env.CI !== "true") {
+      console.log("  Auto-detected: HeyGen credentials -> suggesting heygen preset");
+    }
+  }
+
   if (webSearchConfig) suggestions.push("brave");
 
   return suggestions;
