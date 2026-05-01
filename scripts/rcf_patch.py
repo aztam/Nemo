@@ -3,8 +3,10 @@ Patch replaceConfigFile in OpenClaw dist to wrap the
 tryWriteSingleTopLevelIncludeMutation/writeConfigFile block in a try/catch
 that suppresses EACCES when running inside an OpenShell sandbox.
 
-Uses regex matching instead of exact-string matching so minor formatting
-or whitespace changes in OpenClaw dist don't cause false misses (#2689).
+Uses a broad regex anchored on function-call names, not whitespace or argument
+ordering, so minor formatting changes across OpenClaw versions don't cause
+false misses (#2689). The match is scoped to the replaceConfigFile function
+body to avoid patching unrelated blocks.
 """
 import re
 import sys
@@ -12,14 +14,34 @@ import sys
 p = sys.argv[1]
 src = open(p).read()
 
-# Match the block tolerating whitespace/indentation differences.
+# Scope the search to the replaceConfigFile function body.
+fn_start = src.find("async function replaceConfigFile(")
+assert fn_start != -1, "replaceConfigFile function not found in file"
+# Find the matching closing brace by walking the source.
+depth = 0
+fn_body_start = src.index("{", fn_start)
+i = fn_body_start
+while i < len(src):
+    if src[i] == "{":
+        depth += 1
+    elif src[i] == "}":
+        depth -= 1
+        if depth == 0:
+            break
+    i += 1
+fn_src = src[fn_body_start : i + 1]
+
+# Match the tryWriteSingleTopLevelIncludeMutation / writeConfigFile block.
+# - Tolerates any whitespace around !, await, (, {, }, commas, ;
+# - Allows optional semicolon at end
+# - Uses DOTALL so \s matches newlines
 pat = re.compile(
-    r'(?P<pre>[ \t]*)if\s*\(!await\s+tryWriteSingleTopLevelIncludeMutation\('
-    r'\{[^}]*?snapshot[^}]*?nextConfig:\s*params\.nextConfig[^}]*?\}\)\)'
-    r'\s*await\s+writeConfigFile\(params\.nextConfig,\s*\{[^}]*?\}\s*\);',
+    r"(?P<pre>[ \t]*)if\s*\(\s*!\s*await\s+tryWriteSingleTopLevelIncludeMutation\s*\("
+    r"\s*\{[^}]*?snapshot[^}]*?nextConfig\s*:\s*params\.nextConfig[^}]*?\}\s*\)\s*\)"
+    r"\s*await\s+writeConfigFile\s*\(\s*params\.nextConfig\s*,\s*\{[^}]*?\}\s*\)\s*;?",
     re.DOTALL,
 )
-m = pat.search(src)
+m = pat.search(fn_src)
 assert m, "tryWriteSingleTopLevelIncludeMutation/writeConfigFile pattern not found in replaceConfigFile"
 
 indent = m.group("pre")
@@ -35,5 +57,10 @@ replacement = (
     + ' console.error("[nemoclaw] Config is read-only in sandbox \\u2014 plugin metadata not persisted (plugins auto-load from extensions/)"); }'
     + " else { throw _rcfErr; } }"
 )
-open(p, "w").write(src[: m.start()] + replacement + src[m.end() :])
+
+# Reconstruct: everything before the fn body match, patched fn body, rest.
+fn_offset = fn_body_start
+patched_fn = fn_src[: m.start()] + replacement + fn_src[m.end() :]
+out = src[:fn_offset] + patched_fn + src[fn_offset + len(fn_src):]
+open(p, "w").write(out)
 print(f"[nemoclaw] rcf_patch applied to {p}")
