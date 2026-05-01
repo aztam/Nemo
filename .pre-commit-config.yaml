@@ -255,6 +255,15 @@ repos:
         stages: [pre-push]
         priority: 10
 
+      - id: skills-eval-stubs
+        name: Reject scaffold stubs in .agents/skills/nemoclaw-user-*/evals/evals.json
+        entry: npx tsx scripts/check-skills-eval-stubs.ts
+        language: system
+        files: ^\.agents/skills/nemoclaw-user-[^/]+/evals/evals\.json$
+        pass_filenames: true
+        stages: [pre-push]
+        priority: 10
+
   # ── post-merge / post-checkout: warn about stale compiled dist/ ───────────
   # See #1958 — dist/ is gitignored, so git pull / checkout can leave stale
   # compiled output. This hook warns the developer immediately after the git
