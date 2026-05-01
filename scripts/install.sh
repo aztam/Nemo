@@ -1486,7 +1486,8 @@ run_installer_host_preflight() {
 }
 
 run_onboard() {
-  show_usage_notice
+  # NOTE(#2671): show_usage_notice moved to before Phase 2 in the main
+  # install flow. Keep onboarding free of duplicate prompt.
   info "Running ${_CLI_BIN} onboard…"
   local -a onboard_cmd=(onboard)
   local session_file="${HOME}/.nemoclaw/onboard-session.json"
@@ -1664,6 +1665,12 @@ main() {
   step 1 "Node.js"
   install_nodejs
   ensure_supported_runtime
+
+  # Show the third-party usage notice after Node.js is installed but before
+  # Phase 2 (NemoClaw CLI). This guarantees node is available for the notice
+  # UI while still ensuring rejection leaves no partially-installed CLI on PATH
+  # (#2671). Keep this outside run_onboard().
+  show_usage_notice
 
   step 2 "${_CLI_DISPLAY} CLI"
   # Local inference setup is opt-in via NEMOCLAW_PROVIDER. Both functions
