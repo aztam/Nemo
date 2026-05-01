@@ -64,7 +64,7 @@ The wizard creates an OpenShell gateway, registers inference providers, builds t
 Use this command for new installs and for recreating a sandbox after changes to policy or configuration.
 
 ```console
-$ nemoclaw onboard [--non-interactive] [--resume] [--recreate-sandbox] [--from <Dockerfile>] [--name <sandbox>] [--agent <name>] [--control-ui-port <N>] [--yes-i-accept-third-party-software]
+$ nemoclaw onboard [--non-interactive] [--resume | --fresh] [--recreate-sandbox] [--from <Dockerfile>] [--name <sandbox>] [--agent <name>] [--control-ui-port <N>] [--yes-i-accept-third-party-software]
 ```
 
 :::{warning}
@@ -217,6 +217,19 @@ This variant of `nemoclaw onboard` accepts a `--from <Dockerfile>` argument to b
 ```console
 $ nemoclaw onboard --from ./Dockerfile.custom
 ```
+
+### GPU passthrough
+
+When `nemoclaw onboard` detects an NVIDIA GPU on the host (`nvidia-smi` succeeds), it automatically enables GPU passthrough at both the gateway and sandbox level.
+No flag is required — `nvidia-smi` and CUDA workloads work inside the sandbox out of the box.
+
+Prerequisites:
+
+- NVIDIA GPU drivers installed and working (`nvidia-smi` must succeed).
+- NVIDIA Container Toolkit configured for Docker.
+
+If a gateway already exists without GPU passthrough, onboarding will exit with guidance to destroy and re-onboard.
+To add GPU to an existing sandbox, use `--recreate-sandbox`.
 
 ### `nemoclaw list`
 

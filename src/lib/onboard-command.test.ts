@@ -44,6 +44,7 @@ describe("onboard command", () => {
       acceptThirdPartySoftware: true,
       agent: null,
       controlUiPort: null,
+
     });
   });
 
@@ -69,6 +70,7 @@ describe("onboard command", () => {
       acceptThirdPartySoftware: true,
       agent: null,
       controlUiPort: null,
+
     });
   });
 
@@ -93,6 +95,7 @@ describe("onboard command", () => {
       acceptThirdPartySoftware: false,
       agent: null,
       controlUiPort: null,
+
     });
   });
 
@@ -145,6 +148,7 @@ describe("onboard command", () => {
       acceptThirdPartySoftware: false,
       agent: null,
       controlUiPort: null,
+
     });
   });
 
@@ -170,6 +174,7 @@ describe("onboard command", () => {
       acceptThirdPartySoftware: false,
       agent: null,
       controlUiPort: null,
+
     });
   });
 
@@ -216,6 +221,7 @@ describe("onboard command", () => {
       acceptThirdPartySoftware: false,
       agent: null,
       controlUiPort: null,
+
     });
   });
 
@@ -351,6 +357,7 @@ describe("onboard command", () => {
       acceptThirdPartySoftware: false,
       agent: "openclaw",
       controlUiPort: null,
+
     });
   });
 
@@ -485,6 +492,7 @@ describe("onboard command", () => {
       acceptThirdPartySoftware: false,
       agent: null,
       controlUiPort: null,
+
     });
   });
 
@@ -505,5 +513,36 @@ describe("onboard command", () => {
     expect(lines.join("\n")).toContain("`nemoclaw setup` is deprecated");
     expect(lines.join("\n")).toContain("Use `nemoclaw onboard` instead");
     expect(runOnboard).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects --gpu as an unknown option (GPU passthrough is auto-detected)", () => {
+    const errors: string[] = [];
+    expect(() =>
+      parseOnboardArgs(
+        ["--gpu", "--non-interactive"],
+        "--yes-i-accept-third-party-software",
+        "NEMOCLAW_ACCEPT_THIRD_PARTY_SOFTWARE",
+        {
+          env: {},
+          error: (message = "") => errors.push(message),
+          exit: exitWithPrefixedCode,
+        },
+      ),
+    ).toThrow("exit:1");
+    expect(errors.join("\n")).toContain("Unknown onboard option(s): --gpu");
+  });
+
+  it("does not include gpu in parsed result", () => {
+    const result = parseOnboardArgs(
+      ["--non-interactive"],
+      "--yes-i-accept-third-party-software",
+      "NEMOCLAW_ACCEPT_THIRD_PARTY_SOFTWARE",
+      {
+        env: {},
+        error: () => {},
+        exit: exitWithCode,
+      },
+    );
+    expect(result).not.toHaveProperty("gpu");
   });
 });
