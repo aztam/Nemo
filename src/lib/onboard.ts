@@ -3210,8 +3210,30 @@ async function startGatewayWithOptions(
     run(["bash", path.join(SCRIPTS, "fix-coredns.sh"), GATEWAY_NAME], {
       ignoreError: true,
     });
+    const corednsReady = waitUntil(() => {
+      const check = runCaptureOpenshell(
+        [
+          "doctor",
+          "exec",
+          "--",
+          "kubectl",
+          "get",
+          "pods",
+          "-n",
+          "kube-system",
+          "-l",
+          "k8s-app=kube-dns",
+          "-o",
+          'jsonpath={range .items[*]}{.status.phase}{" "}{range .status.containerStatuses[*]}{.ready}{" "}{end}{end}',
+        ],
+        { ignoreError: true },
+      );
+      return check.includes("Running") && !check.includes("false") && check.includes("true");
+    }, 10);
+    if (!corednsReady) {
+      console.warn("  CoreDNS did not report ready within timeout; continuing may cause DNS flakiness.");
+    }
   }
-  sleep(5);
   runOpenshell(["gateway", "select", GATEWAY_NAME], { ignoreError: true });
   process.env.OPENSHELL_GATEWAY = GATEWAY_NAME;
 }
@@ -3381,6 +3403,26 @@ async function recoverGatewayRuntime() {
         run(["bash", path.join(SCRIPTS, "fix-coredns.sh"), GATEWAY_NAME], {
           ignoreError: true,
         });
+        waitUntil(() => {
+          const check = runCaptureOpenshell(
+            [
+              "doctor",
+              "exec",
+              "--",
+              "kubectl",
+              "get",
+              "pods",
+              "-n",
+              "kube-system",
+              "-l",
+              "k8s-app=kube-dns",
+              "-o",
+              'jsonpath={range .items[*]}{.status.phase}{" "}{range .status.containerStatuses[*]}{.ready}{" "}{end}{end}',
+            ],
+            { ignoreError: true },
+          );
+          return check.includes("Running") && !check.includes("false") && check.includes("true");
+        }, 10);
       }
       return true;
     }
@@ -5430,7 +5472,11 @@ async function setupNim(
         runShell(`OLLAMA_HOST=0.0.0.0:${OLLAMA_PORT} ollama serve > /dev/null 2>&1 &`, {
           ignoreError: true,
         });
-        sleep(2);
+        if (!waitForHttp(`http://127.0.0.1:${OLLAMA_PORT}/`, 10)) {
+          console.error(`  Ollama did not become ready on :${OLLAMA_PORT} within timeout.`);
+          if (isNonInteractive()) process.exit(1);
+          continue selectionLoop;
+        }
         if (!startOllamaAuthProxy()) {
           process.exit(1);
         }
@@ -6265,17 +6311,26 @@ async function _setupPolicies(
     }
     note(`  [non-interactive] Applying policy presets: ${selectedPresets.join(", ")}`);
     for (const name of selectedPresets) {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      let lastErr: Error | null = null;
+      const success = waitUntil(() => {
         try {
-          policies.applyPreset(sandboxName, name);
-          break;
+          const applied = policies.applyPreset(sandboxName, name);
+          if (!applied) {
+            lastErr = new Error(`applyPreset returned false for preset ${name}`);
+            return false;
+          }
+          return true;
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          if (!message.includes("sandbox not found") || attempt === 2) {
+          lastErr = err as Error;
+          const message = err && (err as any).message ? (err as any).message : String(err);
+          if (!message.includes("sandbox not found")) {
             throw err;
           }
-          sleep(2);
+          return false;
         }
+      }, 10, 2000);
+      if (!success && lastErr) {
+        throw lastErr;
       }
     }
   } else {
@@ -6988,41 +7043,55 @@ function syncPresetSelection(
   const newlySelected = target.filter((name) => !appliedSet.has(name));
 
   for (const name of deselected) {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    let lastErr: Error | null = null;
+    const success = waitUntil(() => {
       try {
-        if (!policies.removePreset(sandboxName, name)) {
-          throw new Error(`Failed to remove preset '${name}'.`);
+        const removed = policies.removePreset(sandboxName, name);
+        if (!removed) {
+          lastErr = new Error(`removePreset returned false for preset ${name}`);
+          return false;
         }
-        break;
+        return true;
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (!message.includes("sandbox not found") || attempt === 2) {
+        lastErr = err as Error;
+        const message = err && (err as any).message ? (err as any).message : String(err);
+        if (!message.includes("sandbox not found")) {
           throw err;
         }
-        sleep(2);
+        return false;
       }
+    }, 10, 2000);
+    if (!success && lastErr) {
+      throw lastErr;
     }
   }
 
   for (const name of newlySelected) {
     const options = accessByName ? { access: accessByName[name] } : undefined;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    let lastErr: Error | null = null;
+    const success = waitUntil(() => {
       try {
         // applyPreset returns false (without throwing) on some error paths —
         // e.g. unknown preset, malformed YAML. Treat that as a failure so
         // setupPoliciesWithSelection doesn't silently report success on a
         // preset that never got applied.
-        if (!policies.applyPreset(sandboxName, name, options)) {
-          throw new Error(`Failed to apply preset '${name}'.`);
+        const applied = policies.applyPreset(sandboxName, name, options);
+        if (!applied) {
+          lastErr = new Error(`applyPreset returned false for preset ${name}`);
+          return false;
         }
-        break;
+        return true;
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (!message.includes("sandbox not found") || attempt === 2) {
+        lastErr = err as Error;
+        const message = err && (err as any).message ? (err as any).message : String(err);
+        if (!message.includes("sandbox not found")) {
           throw err;
         }
-        sleep(2);
+        return false;
       }
+    }, 10, 2000);
+    if (!success && lastErr) {
+      throw lastErr;
     }
   }
 }
