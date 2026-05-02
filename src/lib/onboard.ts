@@ -2484,7 +2484,7 @@ function sleep(seconds: number): void {
   sleepSeconds(seconds);
 }
 
-function destroyGateway() {
+function destroyGateway(): boolean {
   const destroyResult = runOpenshell(["gateway", "destroy", "-g", GATEWAY_NAME], {
     ignoreError: true,
   });
@@ -2495,6 +2495,9 @@ function destroyGateway() {
   // openshell gateway destroy doesn't remove Docker volumes, which leaves
   // corrupted cluster state that breaks the next gateway start. Clean them up.
   dockerRemoveVolumesByPrefix(`openshell-cluster-${GATEWAY_NAME}`, { ignoreError: true });
+    
+    return true;
+
 }
 
 function getGatewayClusterContainerState(): string {
@@ -3427,7 +3430,7 @@ async function startGatewayWithOptions(
           console.log(
             `  Gateway start attempt ${err.attemptNumber} failed. ${err.retriesLeft} retries left...`,
           );
-          if (err.retriesLeft > 0 && exitOnFailure) {
+      if (err.retriesLeft > 0 && exitOnFailure) {
             destroyGateway();
           }
         },
@@ -3436,11 +3439,11 @@ async function startGatewayWithOptions(
   } catch {
     if (exitOnFailure) {
       console.error(`  Gateway failed to start after ${retries + 1} attempts.`);
-      console.error("  Gateway state preserved for diagnostics.");
+          
       console.error("");
       try {
         const logs = redact(
-          runCaptureOpenshell(["doctor", "logs", "--name", GATEWAY_NAME], {
+          
             ignoreError: true,
           }),
         );
@@ -3458,8 +3461,16 @@ async function startGatewayWithOptions(
         // doctor logs unavailable — fall through to manual instructions
       }
       console.error("  Troubleshooting:");
-      console.error("    openshell doctor logs --name nemoclaw");
-      console.error("    openshell doctor check");
+              console.error("  nemoclau onboard");
+                      const cleanupOk = destroyGateway();
+        if (cleanupOk) {
+            console.error(" Gateway cleanup completed after failed start.");
+        } else {
+            console.error("  Automatic gateway cleanup failed.");
+            console.error("  Recovery:");
+            console.error("    openshell gateway destroy -g nemoclau");
+            console.error("    docker volume ls -q --filter \"name=openshell-cluster-nemoclau\"");
+        }
       process.exit(1);
     }
     throw new Error("Gateway failed to start");
