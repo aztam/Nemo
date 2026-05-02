@@ -289,16 +289,22 @@ describe("NC-2227-04: sandbox-state.ts tar commands do not follow symlinks", () 
 
   it("backup tar command does not use -h flag (no symlink following)", () => {
     const src = getSourceCode();
-    // Find the backup tar command in backupSandboxState
+    // Find the backup tar command in backupSandboxState (bounded to that
+    // function only — stop at restoreSandboxState so restore-path tar
+    // commands don't satisfy this assertion if the backup command regresses).
     const fnStart = src.indexOf("function backupSandboxState");
     expect(fnStart).not.toBe(-1);
-    const fnBody = src.slice(fnStart);
+    const fnEnd = src.indexOf("function restoreSandboxState", fnStart);
+    const fnBody = src.slice(fnStart, fnEnd === -1 ? undefined : fnEnd);
 
-    // The tar command should be `tar -cf` not `tar -chf`
-    const tarCmdMatch = fnBody.match(/tar -c([a-z]*)f/g);
-    expect(tarCmdMatch).not.toBeNull();
-    for (const match of tarCmdMatch!) {
-      expect(match).not.toContain("h");
+    // The tar command should be `tar ... -cf` not `tar ... -chf`
+    // Account for flags like --ignore-failed-read between tar and -cf.
+    // Use matchAll to extract only the flags between -c and f (capture
+    // group 1), not the entire match which may contain unrelated 'h's.
+    const tarCmdMatches = [...fnBody.matchAll(/tar\b[^\n]*?-c([a-z]*)f/g)];
+    expect(tarCmdMatches.length).toBeGreaterThan(0);
+    for (const m of tarCmdMatches) {
+      expect(m[1]).not.toContain("h");
     }
   });
 
