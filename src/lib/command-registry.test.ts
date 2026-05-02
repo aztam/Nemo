@@ -79,9 +79,9 @@ describe("command-registry", () => {
   });
 
   describe("hidden commands", () => {
-    it("exactly 9 hidden commands: help/version aliases + shields + config", () => {
+    it("exactly 11 hidden commands: help/version aliases + shields + config", () => {
       const hidden = COMMANDS.filter((c) => c.hidden);
-      expect(hidden).toHaveLength(9);
+      expect(hidden).toHaveLength(11);
       const usages = hidden.map((c) => c.usage).sort();
       expect(usages).toEqual([
         "nemoclaw --help",
@@ -89,6 +89,8 @@ describe("command-registry", () => {
         "nemoclaw -h",
         "nemoclaw -v",
         "nemoclaw <name> config get",
+        "nemoclaw <name> config rotate-token",
+        "nemoclaw <name> config set",
         "nemoclaw <name> shields down",
         "nemoclaw <name> shields status",
         "nemoclaw <name> shields up",
@@ -138,6 +140,8 @@ describe("command-registry", () => {
       const list = canonicalUsageList();
       expect(list).not.toContain("nemoclaw <name> shields down");
       expect(list).not.toContain("nemoclaw <name> config get");
+      expect(list).not.toContain("nemoclaw <name> config set");
+      expect(list).not.toContain("nemoclaw <name> config rotate-token");
     });
   });
 

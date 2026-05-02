@@ -48,6 +48,7 @@ const { getCredential, prompt: askPrompt } = require("./lib/credentials");
 const registry = require("./lib/registry");
 import type { SandboxEntry } from "./lib/registry";
 const nim = require("./lib/nim");
+const sandboxConfig = require("./lib/sandbox-config");
 const policies = require("./lib/policies");
 const shields = require("./lib/shields");
 const { parseGatewayInference } = require("./lib/inference-config");
@@ -4605,9 +4606,10 @@ function printConnectOrderHint(candidate: string | null): void {
 
 // ── Dispatch ─────────────────────────────────────────────────────
 
-const [cmd, ...args] = process.argv.slice(2);
+async function dispatchCli(argv = process.argv.slice(2)) {
+  const [cmd, ...args] = argv;
 
-(async () => {
+  // eslint-disable-next-line complexity
   // No command → help
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
     help();
@@ -4934,10 +4936,89 @@ const [cmd, ...args] = process.argv.slice(2);
           case "-h":
             printSandboxActionUsage("config get [--key dotpath] [--format json|yaml]");
             break;
+          case "set": {
+            const setOpts: {
+              key: string | null;
+              value: string | null;
+              restart: boolean;
+              acceptNewPath: boolean;
+            } = {
+              key: null,
+              value: null,
+              restart: false,
+              acceptNewPath: false,
+            };
+            for (let i = 1; i < actionArgs.length; i++) {
+              const flag = actionArgs[i];
+              if (flag === "--key") {
+                if (i + 1 >= actionArgs.length || actionArgs[i + 1].startsWith("--")) {
+                  console.error("  --key requires a value.");
+                  console.error(
+                    `  Usage: ${CLI_NAME} <name> config set --key <dotpath> --value <value> [--restart] [--config-accept-new-path]`,
+                  );
+                  process.exit(1);
+                }
+                setOpts.key = actionArgs[++i];
+              } else if (flag === "--value") {
+                if (i + 1 >= actionArgs.length || actionArgs[i + 1].startsWith("--")) {
+                  console.error("  --value requires a value.");
+                  console.error(
+                    `  Usage: ${CLI_NAME} <name> config set --key <dotpath> --value <value> [--restart] [--config-accept-new-path]`,
+                  );
+                  process.exit(1);
+                }
+                setOpts.value = actionArgs[++i];
+              } else if (flag === "--restart") {
+                setOpts.restart = true;
+              } else if (flag === "--config-accept-new-path") {
+                setOpts.acceptNewPath = true;
+              } else {
+                console.error(`  Unknown flag: ${flag}`);
+                console.error(
+                  `  Usage: ${CLI_NAME} <name> config set --key <dotpath> --value <value> [--restart] [--config-accept-new-path]`,
+                );
+                process.exit(1);
+              }
+            }
+            await sandboxConfig.configSet(cmd, setOpts);
+            break;
+          }
+          case "rotate-token": {
+            const tokenOpts: { fromEnv: string | null; fromStdin: boolean } = {
+              fromEnv: null,
+              fromStdin: false,
+            };
+            for (let i = 1; i < actionArgs.length; i++) {
+              const flag = actionArgs[i];
+              if (flag === "--from-env") {
+                if (i + 1 >= actionArgs.length || actionArgs[i + 1].startsWith("--")) {
+                  console.error("  --from-env requires a variable name.");
+                  console.error(
+                    `  Usage: ${CLI_NAME} <name> config rotate-token [--from-env <VAR>] [--from-stdin]`,
+                  );
+                  process.exit(1);
+                }
+                tokenOpts.fromEnv = actionArgs[++i];
+              } else if (flag === "--from-stdin") {
+                tokenOpts.fromStdin = true;
+              } else {
+                console.error(`  Unknown flag: ${flag}`);
+                console.error(
+                  `  Usage: ${CLI_NAME} <name> config rotate-token [--from-env <VAR>] [--from-stdin]`,
+                );
+                process.exit(1);
+              }
+            }
+            await sandboxConfig.configRotateToken(cmd, tokenOpts);
+            break;
+          }
           default:
+            console.error(`  Usage: ${CLI_NAME} <name> config <get|set|rotate-token>`);
+            console.error("    get           [--key dotpath] [--format json|yaml]");
             console.error(
-              `  Usage: ${CLI_NAME} <name> config get [--key dotpath] [--format json|yaml]`,
+              "    set           --key <dotpath> --value <value> [--restart] [--config-accept-new-path]",
             );
+            console.error("    rotate-token  [--from-env <VAR>] [--from-stdin]");
             process.exit(1);
         }
         break;
@@ -4966,4 +5047,10 @@ const [cmd, ...args] = process.argv.slice(2);
 
   console.error(`  Run '${CLI_NAME} help' for usage.`);
   process.exit(1);
-})();
+}
+
+if (process.env.NEMOCLAW_DISABLE_AUTO_DISPATCH !== "1") {
+  void dispatchCli();
+}
+
+module.exports.dispatchCli = dispatchCli;
