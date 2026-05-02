@@ -305,7 +305,7 @@ import type { ProbeRecovery } from "./validation-recovery";
 import type { SandboxCreateFailure, ValidationClassification } from "./validation";
 import type { TierDefinition, TierPreset } from "./tiers";
 import type { StreamSandboxCreateResult } from "./sandbox-create-stream";
-import type { WebSearchConfig } from "./web-search";
+import type { WebSearchConfig, WebSearchProvider, PersistedWebSearchConfig } from "./web-search";
 import type {
   ModelCatalogFetchResult,
   ModelValidationResult,
@@ -1808,6 +1808,173 @@ function agentSupportsWebSearch(
   return false;
 }
 
+/**
+ * Resolve the web search provider from the environment variable, falling back
+ * to "brave" when unset or invalid. Used in non-interactive mode.
+ */
+function resolveNonInteractiveWebSearchProvider(): WebSearchProvider {
+  const envValue = process.env[webSearch.WEB_SEARCH_PROVIDER_ENV];
+  if (!envValue) return "brave";
+  const parsed = webSearch.parseWebSearchProvider(envValue);
+  if (!parsed) {
+    throw new Error(
+      `Invalid NEMOCLAW_WEB_SEARCH_PROVIDER="${envValue}". Valid values: brave, gemini, tavily.`,
+    );
+  }
+  return parsed;
+}
+
+/**
+ * Prompt the user to select a web search provider interactively.
+ * Returns null if the user chooses to skip.
+ */
+async function promptWebSearchProviderSelection(): Promise<WebSearchProvider | null> {
+  const providers = webSearch.listWebSearchProviders();
+  console.log("");
+  console.log("  Web search providers:");
+  for (let i = 0; i < providers.length; i++) {
+    console.log(`    ${i + 1}) ${providers[i].label}`);
+  }
+  console.log(`    ${providers.length + 1}) Skip`);
+  console.log("");
+
+  while (true) {
+    const answer = (
+      await prompt(`  Select provider [1-${providers.length + 1}]: `)
+    ).trim();
+    const index = parseInt(answer, 10);
+    if (index >= 1 && index <= providers.length) {
+      return providers[index - 1].provider;
+    }
+    if (index === providers.length + 1) {
+      return null;
+    }
+    // Also accept provider names directly
+    const parsed = webSearch.parseWebSearchProvider(answer);
+    if (parsed) return parsed;
+    if (answer.toLowerCase() === "skip") return null;
+    console.log(`  Please enter a number 1-${providers.length + 1} or provider name.`);
+  }
+}
+
+/**
+ * Validate a web search API key for the given provider.
+ * Currently only Brave has a live validation endpoint. For Gemini and Tavily,
+ * we accept any non-empty key (format validation only).
+ */
+function validateWebSearchApiKey(
+  provider: WebSearchProvider,
+  apiKey: string,
+): ValidationResult {
+  if (provider === "brave") {
+    return validateBraveSearchApiKey(apiKey);
+  }
+  // For Gemini and Tavily, perform basic format validation.
+  // Live validation would require making an actual search request.
+  const trimmed = (apiKey || "").trim();
+  if (!trimmed) {
+    return { ok: false, message: "API key cannot be empty." };
+  }
+  // Gemini keys are typically 39 chars (AIza...), Tavily keys are 20+ chars.
+  // Reject obviously invalid short strings.
+  if (trimmed.length < 10) {
+    return { ok: false, message: `API key is too short (${trimmed.length} chars). Check that you pasted the full key.` };
+  }
+  return { ok: true };
+}
+
+/**
+ * Provider-agnostic recovery prompt for web search credential validation failures.
+ */
+async function promptWebSearchRecovery(
+  providerLabel: string,
+  validation: ValidationFailureLike,
+): Promise<"retry" | "skip"> {
+  const recovery = classifyValidationFailure(validation);
+
+  if (recovery.kind === "credential") {
+    console.log(`  ${providerLabel} rejected that API key.`);
+  } else if (recovery.kind === "transport") {
+    console.log(getTransportRecoveryMessage(validation));
+  } else {
+    console.log(`  ${providerLabel} validation did not succeed.`);
+  }
+
+  const answer = (await prompt("  Type 'retry', 'skip', or 'exit' [retry]: ")).trim().toLowerCase();
+  if (answer === "skip") return "skip";
+  if (answer === "exit" || answer === "quit") {
+    exitOnboardFromPrompt();
+  }
+  return "retry";
+}
+
+/**
+ * Prompt for and validate a web search API key for the given provider.
+ * Returns the validated key or null if the user skips.
+ */
+async function ensureValidatedWebSearchCredential(
+  provider: WebSearchProvider,
+  nonInteractive = isNonInteractive(),
+): Promise<string | null> {
+  const meta = webSearch.getWebSearchProvider(provider);
+  const savedApiKey = getCredential(meta.credentialEnv);
+  let apiKey: string | null =
+    savedApiKey || normalizeCredentialValue(process.env[meta.credentialEnv]);
+  let usingSavedKey = Boolean(savedApiKey);
+
+  while (true) {
+    if (!apiKey) {
+      if (nonInteractive) {
+        throw new Error(
+          `${meta.label} requires ${meta.credentialEnv} or a saved credential in non-interactive mode.`,
+        );
+      }
+      console.log("");
+      console.log(`  Get your ${meta.label} API key from: ${meta.helpUrl}`);
+      console.log("");
+      apiKey = normalizeCredentialValue(
+        await prompt(`  ${meta.label} API key: `, { secret: true }),
+      );
+      if (!apiKey) {
+        console.error(`  ${meta.label} API key is required.`);
+        continue;
+      }
+      usingSavedKey = false;
+    }
+
+    const validation = validateWebSearchApiKey(provider, apiKey);
+    if (validation.ok) {
+      saveCredential(meta.credentialEnv, apiKey);
+      process.env[meta.credentialEnv] = apiKey;
+      return apiKey;
+    }
+
+    const prefix = usingSavedKey
+      ? `  Saved ${meta.label} API key validation failed.`
+      : `  ${meta.label} API key validation failed.`;
+    console.error(prefix);
+    if (validation.message) {
+      console.error(`  ${validation.message}`);
+    }
+
+    if (nonInteractive) {
+      throw new Error(
+        validation.message || `${meta.label} API key validation failed in non-interactive mode.`,
+      );
+    }
+
+    const action = await promptWebSearchRecovery(meta.label, validation);
+    if (action === "skip") {
+      console.log(`  Skipping ${meta.label} setup.`);
+      console.log("");
+      return null;
+    }
+
+    apiKey = null;
+    usingSavedKey = false;
+  }
+}
+
 async function configureWebSearch(
   existingConfig: WebSearchConfig | null = null,
   agent: AgentDefinition | null = null,
@@ -1819,42 +1986,48 @@ async function configureWebSearch(
   }
 
   if (existingConfig) {
-    return { fetchEnabled: true };
+    return existingConfig;
   }
 
   if (isNonInteractive()) {
-    const braveApiKey = normalizeCredentialValue(process.env[webSearch.BRAVE_API_KEY_ENV]);
-    if (!braveApiKey) {
+    const provider = resolveNonInteractiveWebSearchProvider();
+    const meta = webSearch.getWebSearchProvider(provider);
+    const apiKey =
+      getCredential(meta.credentialEnv) ||
+      normalizeCredentialValue(process.env[meta.credentialEnv]);
+    if (!apiKey) {
       return null;
     }
-    note("  [non-interactive] Brave Web Search requested.");
-    const validation = validateBraveSearchApiKey(braveApiKey);
+    note(`  [non-interactive] ${meta.label} web search requested.`);
+    const validation = validateWebSearchApiKey(provider, apiKey);
     if (!validation.ok) {
       console.warn(
-        `  Brave Search API key validation failed. Web search will be disabled — re-enable later via \`${cliName()} config web-search\`.`,
+        `  ${meta.label} API key validation failed. Web search will be disabled — re-enable later via \`${cliName()} config web-search\`.`,
       );
       if (validation.message) {
         console.warn(`  ${validation.message}`);
       }
       return null;
     }
-    saveCredential(webSearch.BRAVE_API_KEY_ENV, braveApiKey);
-    process.env[webSearch.BRAVE_API_KEY_ENV] = braveApiKey;
-    return { fetchEnabled: true };
+    saveCredential(meta.credentialEnv, apiKey);
+    process.env[meta.credentialEnv] = apiKey;
+    return { provider, fetchEnabled: true };
   }
-  const enableAnswer = await prompt("  Enable Brave Web Search? [y/N]: ");
-  if (!isAffirmativeAnswer(enableAnswer)) {
+
+  const provider = await promptWebSearchProviderSelection();
+  if (!provider) {
     return null;
   }
 
-  const braveApiKey = await ensureValidatedBraveSearchCredential();
-  if (!braveApiKey) {
+  const apiKey = await ensureValidatedWebSearchCredential(provider);
+  if (!apiKey) {
     return null;
   }
 
-  console.log("  ✓ Enabled Brave Web Search");
+  const meta = webSearch.getWebSearchProvider(provider);
+  console.log(`  ✓ Enabled ${meta.label}`);
   console.log("");
-  return { fetchEnabled: true };
+  return { provider, fetchEnabled: true };
 }
 
 /**
@@ -2085,6 +2258,21 @@ function patchStagedDockerfile(
     /^ARG NEMOCLAW_WEB_SEARCH_ENABLED=.*$/m,
     `ARG NEMOCLAW_WEB_SEARCH_ENABLED=${webSearchConfig ? "1" : "0"}`,
   );
+  if (webSearchConfig && webSearchConfig.provider && webSearchConfig.provider !== "brave") {
+    // For non-Brave providers, the Dockerfile must declare the NEMOCLAW_WEB_SEARCH_PROVIDER
+    // ARG. If it doesn't (e.g. an older custom Dockerfile), the replace is a no-op and the
+    // image would silently default to Brave — fail fast instead.
+    if (!/^\s*ARG\s+NEMOCLAW_WEB_SEARCH_PROVIDER=/m.test(dockerfile)) {
+      throw new Error(
+        `Selected web search provider "${webSearchConfig.provider}" but the Dockerfile does not declare ARG NEMOCLAW_WEB_SEARCH_PROVIDER. ` +
+          "Update the Dockerfile or select Brave instead.",
+      );
+    }
+    dockerfile = dockerfile.replace(
+      /^ARG NEMOCLAW_WEB_SEARCH_PROVIDER=.*$/m,
+      `ARG NEMOCLAW_WEB_SEARCH_PROVIDER=${webSearchConfig.provider}`,
+    );
+  }
   // Onboard flow expects immediate dashboard access without device pairing,
   // so disable device auth for images built during onboard (see #1217).
   dockerfile = dockerfile.replace(
@@ -3846,8 +4034,10 @@ function formatOnboardConfigSummary({
     Array.isArray(enabledChannels) && enabledChannels.length > 0
       ? enabledChannels.join(", ")
       : "none";
-  const webSearch =
-    webSearchConfig && webSearchConfig.fetchEnabled === true ? "enabled" : "disabled";
+  const webSearchLabel =
+    webSearchConfig && webSearchConfig.fetchEnabled === true
+      ? `enabled (${webSearchConfig.provider})`
+      : "disabled";
   const apiKeyLine = credentialEnv
     ? `  API key:       ${credentialEnv} (staged for OpenShell gateway registration)`
     : `  API key:       (not required for ${provider ?? "this provider"})`;
@@ -3862,7 +4052,7 @@ function formatOnboardConfigSummary({
     `  Provider:      ${provider ?? "(unset)"}`,
     `  Model:         ${model ?? "(unset)"}`,
     apiKeyLine,
-    `  Web search:    ${webSearch}`,
+    `  Web search:    ${webSearchLabel}`,
     `  Messaging:     ${messaging}`,
     `  Sandbox name:  ${sandboxName}`,
     ...noteLines,
@@ -4021,10 +4211,11 @@ async function createSandbox(
     .filter(({ envKey }) => !disabledEnvKeys.has(envKey));
 
   if (webSearchConfig) {
+    const wsMeta = webSearch.getWebSearchProvider(webSearchConfig.provider);
     messagingTokenDefs.push({
-      name: `${sandboxName}-brave-search`,
-      envKey: webSearch.BRAVE_API_KEY_ENV,
-      token: getCredential(webSearch.BRAVE_API_KEY_ENV),
+      name: `${sandboxName}-${wsMeta.policyPreset}-search`,
+      envKey: wsMeta.credentialEnv,
+      token: getCredential(wsMeta.credentialEnv),
     });
   }
   const hasMessagingTokens = messagingTokenDefs.some(({ token }) => !!token);
@@ -4406,12 +4597,17 @@ async function createSandbox(
   }
 
   console.log(`  Creating sandbox '${sandboxName}' (this takes a few minutes on first run)...`);
-  if (webSearchConfig && !getCredential(webSearch.BRAVE_API_KEY_ENV)) {
-    console.error("  Brave Search is enabled, but BRAVE_API_KEY is not available in this process.");
-    console.error(
-      "  Re-run with BRAVE_API_KEY set, or disable Brave Search before recreating the sandbox.",
-    );
-    process.exit(1);
+  if (webSearchConfig) {
+    const wsMeta = webSearch.getWebSearchProvider(webSearchConfig.provider);
+    if (!getCredential(wsMeta.credentialEnv)) {
+      console.error(
+        `  ${wsMeta.label} is enabled, but ${wsMeta.credentialEnv} is not available in this process.`,
+      );
+      console.error(
+        `  Re-run with ${wsMeta.credentialEnv} set, or disable web search before recreating the sandbox.`,
+      );
+      process.exit(1);
+    }
   }
   const tokensByEnvKey = Object.fromEntries(
     messagingTokenDefs.map(({ envKey, token }) => [envKey, token]),
@@ -4589,10 +4785,10 @@ async function createSandbox(
     envArgs.push(formatEnvAssignment("NEMOCLAW_PROXY_PORT", sandboxProxyPort));
   }
   if (webSearchConfig?.fetchEnabled) {
-    const braveKey =
-      getCredential(webSearch.BRAVE_API_KEY_ENV) || process.env[webSearch.BRAVE_API_KEY_ENV];
-    if (braveKey) {
-      envArgs.push(formatEnvAssignment(webSearch.BRAVE_API_KEY_ENV, braveKey));
+    const wsMeta = webSearch.getWebSearchProvider(webSearchConfig.provider);
+    const wsKey = getCredential(wsMeta.credentialEnv) || process.env[wsMeta.credentialEnv];
+    if (wsKey) {
+      envArgs.push(formatEnvAssignment(wsMeta.credentialEnv, wsKey));
     }
   }
   // Slack Socket Mode requires both tokens in the container env so the baked
@@ -6482,7 +6678,10 @@ function getSuggestedPolicyPresets({
   maybeSuggestMessagingPreset("slack", "SLACK_BOT_TOKEN");
   maybeSuggestMessagingPreset("discord", "DISCORD_BOT_TOKEN");
 
-  if (webSearchConfig) suggestions.push("brave");
+  if (webSearchConfig) {
+    const wsMeta = webSearch.getWebSearchProvider(webSearchConfig.provider);
+    suggestions.push(wsMeta.policyPreset);
+  }
 
   return suggestions;
 }
@@ -7131,7 +7330,9 @@ function computeSetupPresetSuggestions(
     if (known && !known.has(name)) return;
     suggestions.push(name);
   };
-  if (webSearchConfig) add("brave");
+  if (webSearchConfig) {
+    add(webSearch.getWebSearchProvider(webSearchConfig.provider).policyPreset);
+  }
   if (provider && LOCAL_INFERENCE_PROVIDERS.includes(provider)) add("local-inference");
   if (Array.isArray(enabledChannels)) {
     for (const channel of enabledChannels) add(channel);
@@ -8356,7 +8557,10 @@ async function onboard(opts: OnboardOptions = {}): Promise<void> {
     let credentialEnv = session?.credentialEnv || null;
     let preferredInferenceApi = session?.preferredInferenceApi || null;
     let nimContainer = session?.nimContainer || null;
-    let webSearchConfig = session?.webSearchConfig || null;
+    let webSearchConfig: WebSearchConfig | null =
+      session?.webSearchConfig?.fetchEnabled === true
+        ? (session.webSearchConfig as WebSearchConfig)
+        : null;
     let forceProviderSelection = false;
     while (true) {
       const resumeProviderSelection =
@@ -8506,7 +8710,8 @@ async function onboard(opts: OnboardOptions = {}): Promise<void> {
       sandboxReuseState === "ready";
     if (resumeSandbox) {
       if (webSearchConfig) {
-        note("  [resume] Reusing Brave Search configuration already baked into the sandbox.");
+        const wsLabel = webSearch.getWebSearchProvider(webSearchConfig.provider).label;
+        note(`  [resume] Reusing ${wsLabel} configuration already baked into the sandbox.`);
       }
       selectedMessagingChannels = session?.messagingChannels ?? [];
       skippedStepMessage("sandbox", sandboxName);
@@ -8535,12 +8740,14 @@ async function onboard(opts: OnboardOptions = {}): Promise<void> {
         }
       }
       let nextWebSearchConfig = webSearchConfig;
-      if (nextWebSearchConfig) {
-        note("  [resume] Revalidating Brave Search configuration for sandbox recreation.");
-        const braveApiKey = await ensureValidatedBraveSearchCredential();
-        nextWebSearchConfig = braveApiKey ? { fetchEnabled: true } : null;
+      if (nextWebSearchConfig && nextWebSearchConfig.fetchEnabled) {
+        const resumeProvider = (nextWebSearchConfig as WebSearchConfig).provider ?? "brave";
+        const meta = webSearch.getWebSearchProvider(resumeProvider);
+        note(`  [resume] Revalidating ${meta.label} configuration for sandbox recreation.`);
+        const apiKey = await ensureValidatedWebSearchCredential(resumeProvider);
+        nextWebSearchConfig = apiKey ? { provider: resumeProvider, fetchEnabled: true } : null;
         if (nextWebSearchConfig) {
-          note("  [resume] Reusing Brave Search configuration.");
+          note(`  [resume] Reusing ${meta.label} configuration.`);
         }
       } else {
         nextWebSearchConfig = await configureWebSearch(null, agent, webSearchSupportProbePath);
