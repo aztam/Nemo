@@ -3,7 +3,7 @@
 
 import { describe, it, expect } from "vitest";
 // Import from compiled dist/ so coverage is attributed correctly.
-import { buildRecoveryScript } from "../../dist/lib/agent-runtime";
+import { buildManualRecoveryCommand, buildRecoveryScript } from "../../dist/lib/agent-runtime";
 import type { AgentDefinition } from "./agent-defs";
 
 function makeAgent(overrides: Partial<AgentDefinition> = {}): AgentDefinition {
@@ -144,5 +144,69 @@ describe("buildRecoveryScript", () => {
       expect(script).toContain(">> /tmp/gateway.log 2>&1 &");
       expect(script).not.toMatch(/[^>]> \/tmp\/gateway\.log 2>&1 &/);
     });
+  });
+});
+
+describe("buildManualRecoveryCommand (#2426)", () => {
+  const hermesAgent = {
+    name: "hermes",
+    displayName: "Hermes Agent",
+    gateway_command: "hermes gateway run",
+  } as unknown as AgentDefinition;
+
+  it("backgrounds the process with nohup and '&'", () => {
+    const cmd = buildManualRecoveryCommand(minimalAgent, 19000);
+    expect(cmd.startsWith("nohup ")).toBe(true);
+    expect(cmd.endsWith(" &")).toBe(true);
+  });
+
+  it("embeds the port, matching buildRecoveryScript", () => {
+    const cmd = buildManualRecoveryCommand(minimalAgent, 19000);
+    expect(cmd).toContain("--port 19000");
+  });
+
+  it("redirects stdout and stderr to /tmp/gateway.log", () => {
+    const cmd = buildManualRecoveryCommand(minimalAgent, 19000);
+    expect(cmd).toContain(">/tmp/gateway.log 2>&1");
+  });
+
+  it("prefixes HERMES_HOME for the hermes agent so the gateway can find its config", () => {
+    const cmd = buildManualRecoveryCommand(hermesAgent, 8642);
+    expect(cmd).toContain("HERMES_HOME=/sandbox/.hermes-data");
+    expect(cmd).toContain("nohup hermes gateway run >/tmp/gateway.log");
+  });
+
+  it("omits --port for hermes so it reads the listen port from HERMES_HOME/config.yaml (NemoClaw provisions 18642, socat bridges 0.0.0.0:8642)", () => {
+    const cmd = buildManualRecoveryCommand(hermesAgent, 8642);
+    expect(cmd).not.toContain("--port");
+    expect(cmd).toBe("HERMES_HOME=/sandbox/.hermes-data nohup hermes gateway run >/tmp/gateway.log 2>&1 &");
+  });
+
+  it("does not prefix HERMES_HOME for non-hermes agents", () => {
+    const cmd = buildManualRecoveryCommand(minimalAgent, 19000);
+    expect(cmd).not.toContain("HERMES_HOME");
+  });
+
+  it("falls back to openclaw gateway run for null agent (OpenClaw path)", () => {
+    const cmd = buildManualRecoveryCommand(null, 18789);
+    expect(cmd).toBe("nohup openclaw gateway run --port 18789 >/tmp/gateway.log 2>&1 &");
+  });
+
+  it("derives the default gateway command from binary_path when gateway_command is whitespace-only (mirrors buildRecoveryScript)", () => {
+    const agent = makeAgent({ gateway_command: "   " });
+    const cmd = buildManualRecoveryCommand(agent, 19000);
+    expect(cmd).toBe("nohup test-agent gateway run --port 19000 >/tmp/gateway.log 2>&1 &");
+  });
+
+  it("derives the default gateway command from binary_path when gateway_command is undefined (mirrors buildRecoveryScript)", () => {
+    const agent = makeAgent({ gateway_command: undefined });
+    const cmd = buildManualRecoveryCommand(agent, 19000);
+    expect(cmd).toBe("nohup test-agent gateway run --port 19000 >/tmp/gateway.log 2>&1 &");
+  });
+
+  it("falls back to openclaw gateway run when both binary_path and gateway_command are absent", () => {
+    const agent = makeAgent({ binary_path: undefined, gateway_command: undefined });
+    const cmd = buildManualRecoveryCommand(agent, 19000);
+    expect(cmd).toBe("nohup openclaw gateway run --port 19000 >/tmp/gateway.log 2>&1 &");
   });
 });
